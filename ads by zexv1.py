@@ -997,6 +997,50 @@ def format_gap(seconds):
     if seconds >= 60: return f"{seconds//60}m{seconds%60}s"
     return f"{seconds}s"
 
+
+# ── Rich UI kit ─────────────────────────────────────────────────────
+UI_BAR = "━━━━━━━━━━━━━━━━━━━━"
+
+
+def ui_header(icon, title, subtitle=""):
+    head = f"{icon}  <b>{title}</b>\n{UI_BAR}"
+    if subtitle:
+        head += f"\n<i>{subtitle}</i>"
+    return head
+
+
+def ui_chip(label, value):
+    return f"{label}  <b>{value}</b>"
+
+
+def ui_quote(lines, expandable=False):
+    body = "\n".join(lines)
+    return ("<blockquote expandable>%s</blockquote>" if expandable else "<blockquote>%s</blockquote>") % body
+
+
+def ui_pre(lines):
+    return "<pre>%s</pre>" % "\n".join(lines)
+
+
+def ui_progress(done, total, width=10):
+    try:
+        done, total = int(done), int(total)
+    except Exception:
+        return "▱" * width
+    if total <= 0:
+        return "▱" * width
+    filled = max(0, min(width, round(width * done / total)))
+    pct = max(0, min(100, round(100 * done / total)))
+    return "▰" * filled + "▱" * (width - filled) + f"  {pct}%"
+
+
+def ui_status(live, running):
+    if live:
+        return "🟢  <b>LIVE</b>"
+    if running:
+        return "🟡  <b>INTERRUPTED</b>"
+    return "🔴  <b>STOPPED</b>"
+
 # Human-like delay patterns for safe mode
 _HUMAN_PATTERNS = [
     # Single wait
@@ -1456,6 +1500,25 @@ def accounts_menu(ud):
                  InlineKeyboardButton("🖼️  Pfp", callback_data="set_pfp")])
     btns.append([InlineKeyboardButton("🔙  Back", callback_data="back_main")])
     return InlineKeyboardMarkup(btns)
+
+def accounts_overview(ud):
+    accs = ud.data.get("acc", {})
+    rows = []
+    for ph, a in accs.items():
+        flag = "🟢" if a.get("active", True) else "🔴"
+        name = esc(a.get("name") or "—")[:24]
+        sess = "✅" if a.get("ss") else "❌"
+        rows.append("%s  <code>…%s</code>  <b>%s</b>\n     session %s   •   %s"
+                    % (flag, esc(ph[-4:]), name, sess,
+                       "rejoin ON" if a.get("active", True) else "rejoin OFF"))
+    if not rows:
+        body = "<i>Koi account add nahi hai. Neeche ➕ Add Account dabao.</i>"
+    else:
+        body = ui_quote(rows, expandable=len(rows) > 4)
+    active = len([p for p in accs if accs[p].get("active", True)])
+    return (ui_header("👤", "ACCOUNTS", "Sessions • proxy • rejoin status") + "\n\n" +
+            ui_pre(["TOTAL      %d" % len(accs), "ACTIVE     %d" % active]) + "\n" + body)
+
 
 def rejoin_folder_label(ud):
     rej = ud.data.get("rej", {})
@@ -4212,8 +4275,20 @@ async def button_handler(update, context):
     try:
         # Navigation
         if data == "back_main":
-            await query.edit_message_text("🏠  <b>MAIN MENU</b>\n━━━━━━━━━━━━━━━━━━\nPick a module:",
-                parse_mode=ParseMode.HTML, reply_markup=main_menu())
+            r = ud.data.get("rej", {})
+            live = rejoin_live(user_id, ud)
+            st = STORAGE.status()
+            txt = (
+                ui_header("🏠", "MAIN MENU", "Apna module choose karo") + "\n\n" +
+                ui_quote([
+                    "👤  <b>Accounts</b>   •   %d" % len(ud.data.get("acc", {})),
+                    "🔄  <b>Rejoin</b>   •   %s" % ("LIVE" if live else "stopped"),
+                    "📂  <b>Folder</b>   •   %s" % esc(rejoin_folder_label(ud)),
+                    "☁️  <b>Cloud</b>   •   %s" % ("online" if st.get("available") else "offline"),
+                ]) + "\n\n" +
+                "<i>Tip: Dashboard se live status dekho.</i>"
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=main_menu())
             log_activity(user_id, "Navigated to main menu")
         elif data == "resume_all":
             ok, msg = await start_rejoin(user_id, context.bot)
@@ -4774,7 +4849,7 @@ async def button_handler(update, context):
             log_activity(user_id, "Started add account flow")
             return PHONE
         elif data == "menu_accounts":
-            await query.edit_message_text("👤  <b>ACCOUNTS</b>\n━━━━━━━━━━━━━━━━━━\nManage your Telegram accounts:",
+            await query.edit_message_text(accounts_overview(ud),
                 parse_mode=ParseMode.HTML, reply_markup=accounts_menu(ud))
             log_activity(user_id, "Opened accounts manager")
         elif data.startswith("rem_acc_"):
@@ -4784,7 +4859,7 @@ async def button_handler(update, context):
                 ud.save()
                 logger.info(f"Removed account {phone} for user {user_id}")
                 log_activity(user_id, f"Deleted account {phone}")
-            await query.edit_message_text("👤  <b>ACCOUNTS</b>\n━━━━━━━━━━━━━━━━━━",
+            await query.edit_message_text(accounts_overview(ud),
                 parse_mode=ParseMode.HTML, reply_markup=accounts_menu(ud))
         elif data.startswith("toggle_acc_"):
             phone = data[11:]
@@ -4794,7 +4869,7 @@ async def button_handler(update, context):
                 ud.save()
                 status = "🟢 enabled" if not cur else "🔴 disabled"
                 log_activity(user_id, f"Account {phone} toggled: {status}")
-            await query.edit_message_text("👤  <b>ACCOUNTS</b>\n━━━━━━━━━━━━━━━━━━",
+            await query.edit_message_text(accounts_overview(ud),
                 parse_mode=ParseMode.HTML, reply_markup=accounts_menu(ud))
 
         # Name/Bio/Pfp
@@ -4817,16 +4892,32 @@ async def button_handler(update, context):
         # Rejoin
         elif data == "menu_rejoin":
             r = ud.data["rej"]
-            await query.edit_message_text(
-                "🔄  <b>REJOIN ENGINE</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"Status:  {'🟢  RUNNING' if rejoin_live(user_id, ud) else ('🟡  INTERRUPTED' if r.get('running') else '🔴  STOPPED')}\n"
-                f"✅  Joined: {r['joined_count']}          ↩️  Left: {r['left_count']}\n"
-                f"⚠️  Failed: {r.get('failed_count', 0)}          🚫  Blocked: {len(r['blacklist'])}\n"
-                f"📋  Groups: {len(r['approved'])}          🔄  Cycles: {'∞' if r['cycles']==0 else r['cycles']}\n"
-                f"💓 Last activity: {r.get('last_heartbeat') or '—'}\n"
-                + (f"⚠️  Error: <code>{html.escape(str(r['last_error'])[:120])}</code>" if r.get('last_error') else ""),
-                parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+            live = rejoin_live(user_id, ud)
+            active_workers = len(r.get("workers") or {})
+            total_acc = len([p for p in ud.data.get("acc", {}) if ud.data["acc"][p].get("active", True)])
+            batch_done = r.get("current_batch", 0)
+            batch_total = r.get("total_batches", 0) or 1
+            txt = (
+                ui_header("🔄", "REJOIN ENGINE", "Distributed cycle • folders • auto-heal") + "\n\n" +
+                ui_status(live, r.get("running")) + "\n" +
+                ui_pre([
+                    "FOLDER     %s" % rejoin_folder_label(ud),
+                    "GROUPS     %d" % len(r.get("approved", [])),
+                    "ACCOUNTS   %d / %d active" % (active_workers or (total_acc if live else 0), total_acc),
+                    "CYCLE      %s" % (r.get("cycle_no", 0)),
+                ]) + "\n" +
+                "📦  <b>Batch</b>  " + ui_progress(batch_done, batch_total) + "\n\n" +
+                ui_quote([
+                    "✅  Joined   <b>%d</b>      ↩️  Left   <b>%d</b>" % (r.get("joined_count", 0), r.get("left_count", 0)),
+                    "⚠️  Failed   <b>%d</b>      🚫  Blocked  <b>%d</b>" % (r.get("failed_count", 0), len(r.get("blacklist", []))),
+                    "⏱️  Gap  <b>%s</b>      🔄  Cycles  <b>%s</b>" % (
+                        format_gap(r.get("gap", 30)), "∞" if r.get("cycles", 0) == 0 else r.get("cycles", 0)),
+                    "💓  Heartbeat  <b>%s</b>" % esc(r.get("last_heartbeat") or "—"),
+                    "📦  Batch size  <b>%s</b>" % ("whole folder" if int(r.get("batch_size") or 0) == 0 else "%d groups" % int(r["batch_size"])),
+                ]) +
+                (("\n\n" + ui_quote(["⚠️  <b>Last error</b>", "<code>%s</code>" % esc(str(r["last_error"])[:160])], expandable=True)) if r.get("last_error") else "")
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
             log_activity(user_id, "Opened rejoin menu")
         elif data == "rejoin_toggle":
             rej = ud.data["rej"]
@@ -6597,12 +6688,25 @@ async def start(update, context):
     ud = get_user_data(user_id)
     acc_count = len(ud.data["acc"])
 
-    await update.message.reply_text(
-        "🎛️  <b>Mega Marketing Bot</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"👤  Accounts: {acc_count}\n"
-        f"🔄  Rejoin:   {'🟢  Running' if rejoin_live(user_id, ud) else '🔴  Stopped'}",
-        parse_mode=ParseMode.HTML, reply_markup=main_menu())
+    live = rejoin_live(user_id, ud)
+    st = STORAGE.status()
+    txt = (
+        ui_header("🎛️", "MEGA MARKETING BOT", "Premium Telegram growth control panel") + "\n\n" +
+        ui_pre([
+            "ACCOUNTS   %d" % acc_count,
+            "REJOIN     %s" % ("RUNNING" if live else "STOPPED"),
+            "FOLDERS    %d" % len(ud.data.get("rej", {}).get("folders", [])),
+            "STORAGE    %s" % ("ONLINE" if st.get("available") else "OFFLINE"),
+        ]) + "\n" +
+        ui_quote([
+            "👤  <b>Accounts</b>   •   %d connected" % acc_count,
+            "🔄  <b>Rejoin</b>   •   %s" % ("active" if live else "idle"),
+            "📂  <b>Folders</b>   •   %s" % esc(rejoin_folder_label(ud)),
+            "🗄️  <b>Cloud DB</b>   •   %s" % ("Telegram channel" if st.get("available") else "local cache"),
+        ]) + "\n\n" +
+        "<i>Neeche se module choose karo ↓</i>"
+    )
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=main_menu())
     log_activity(user_id, "Bot started")
 
 async def stats_cmd(update, context):
