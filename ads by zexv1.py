@@ -141,6 +141,8 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
+BUILD_TAG = "v6.0-UI"
+BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
     t = active_tasks.get(user_id, {}).get(key)
@@ -1435,12 +1437,17 @@ def main_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊  Dashboard", callback_data="menu_dashboard"),
          InlineKeyboardButton("👤  Accounts", callback_data="menu_accounts")],
-        [InlineKeyboardButton("🔄  Rejoin", callback_data="menu_rejoin"),
+        [InlineKeyboardButton("🔄  Rejoin Engine", callback_data="menu_rejoin"),
+         InlineKeyboardButton("📂  Folders", callback_data="rej_folders")],
+        [InlineKeyboardButton("👥  Scraper", callback_data="scraper_hub"),
          InlineKeyboardButton("🚨  Banning", callback_data="menu_banning")],
-        [InlineKeyboardButton("🧩  Features", callback_data="menu_features"),
-         InlineKeyboardButton("📈  Live Logs", callback_data="menu_logs")],
+        [InlineKeyboardButton("⚙️  Group Manager", callback_data="menu_gm"),
+         InlineKeyboardButton("🧩  Features", callback_data="menu_features")],
+        [InlineKeyboardButton("📈  Live Logs", callback_data="menu_logs"),
+         InlineKeyboardButton("☁️  Cloud Storage", callback_data="menu_storage")],
         [InlineKeyboardButton("⚙️  Settings", callback_data="menu_settings"),
          InlineKeyboardButton("❓  Help", callback_data="menu_help")],
+        [InlineKeyboardButton("🏷️  %s" % BUILD_TAG, callback_data="menu_version")],
     ])
 
 def menu_logs_text(ud, user_id):
@@ -4315,6 +4322,39 @@ async def button_handler(update, context):
             log_activity(user_id, "Stopped all tasks after restart")
         elif data == "menu_dashboard":
             await show_dashboard(update, context)
+        elif data == "menu_storage":
+            st = STORAGE.status()
+            txt = (
+                ui_header("☁️", "CLOUD STORAGE", "Telegram channel = permanent database") + "\n\n" +
+                ui_pre([
+                    "STATUS     %s" % ("ONLINE" if st.get("available") else "OFFLINE"),
+                    "NAMESPACE  %s" % st.get("namespace"),
+                    "CHANNEL    %s" % st.get("channel"),
+                    "KEYS       %d" % st.get("keys", 0),
+                    "VERSION    %d" % st.get("version", 0),
+                    "PENDING    %d" % st.get("pending", 0),
+                    "CHUNK      %.1f MB" % ((st.get("chunk_size") or 0) / 1048576.0),
+                ]) + "\n" +
+                ui_quote([
+                    "🗄️  Data channel me chunked documents ke roop me safe hai",
+                    "🔁  Restart ke baad index + data auto reload",
+                    "🧩  Bade payload 8 MB chunks + SHA-256 verified",
+                    "⚠️  Error: <code>%s</code>" % esc(st.get("last_error") or "none"),
+                ], expandable=True)
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄  Refresh", callback_data="menu_storage")],
+                    [InlineKeyboardButton("🔙  Back", callback_data="back_main")]]))
+        elif data == "menu_version":
+            await query.edit_message_text(
+                ui_header("🏷️", "BUILD INFO", "Latest deployed version") + "\n\n" +
+                ui_pre(["TAG      %s" % BUILD_TAG, "DATE     %s" % BUILD_DATE,
+                        "ENGINE   Rejoin v2", "STORAGE  Telegram DB"]) + "\n" +
+                ui_quote(["Agar ye screen dikh rahi hai to naya code live hai.",
+                          "Purane message ke buttons purane hi rehte hain — /start dabao."]),
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠  Main Menu", callback_data="back_main")]]))
         elif data == "menu_logs":
             ud2 = get_user_data(user_id)
             await query.edit_message_text(menu_logs_text(ud2, user_id),
@@ -6704,10 +6744,23 @@ async def start(update, context):
             "📂  <b>Folders</b>   •   %s" % esc(rejoin_folder_label(ud)),
             "🗄️  <b>Cloud DB</b>   •   %s" % ("Telegram channel" if st.get("available") else "local cache"),
         ]) + "\n\n" +
-        "<i>Neeche se module choose karo ↓</i>"
+        "<i>Neeche se module choose karo ↓</i>\n"
+        "<i>%s • %s</i>" % (BUILD_TAG, BUILD_DATE)
     )
     await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=main_menu())
     log_activity(user_id, "Bot started")
+
+async def version_cmd(update, context):
+    if not is_authorized(update.effective_user.id):
+        return
+    st = STORAGE.status()
+    await update.message.reply_text(
+        ui_header("🏷️", "BUILD INFO") + "\n\n" +
+        ui_pre(["TAG      %s" % BUILD_TAG, "DATE     %s" % BUILD_DATE,
+                "STORAGE  %s" % ("ONLINE" if st.get("available") else "OFFLINE"),
+                "NS       %s" % st.get("namespace")]),
+        parse_mode=ParseMode.HTML)
+
 
 async def stats_cmd(update, context):
     if not is_authorized(update.effective_user.id): return
@@ -7101,6 +7154,7 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("version", version_cmd))
     app.add_handler(CommandHandler("cleanup", cleanup_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("scraper_help", scraper_help_cmd))
