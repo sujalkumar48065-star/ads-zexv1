@@ -141,7 +141,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v6.0-UI"
+BUILD_TAG = "v6.1-ALL"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -959,6 +959,47 @@ def log_activity(user_id, action):
     except Exception as e:
         logger.error(f"Failed to buffer activity log: {e}")
 
+_BOT_FLOOD_UNTIL = 0.0
+_BOT_LAST_SEND = 0.0
+_BOT_SEND_GAP = 1.1
+_BOT_SEND_LOCK = asyncio.Lock()
+
+
+def bot_flood_remaining():
+    try:
+        return max(0, int(_BOT_FLOOD_UNTIL - time.time()))
+    except Exception:
+        return 0
+
+
+async def send_guarded(bot, chat_id, text, **kwargs):
+    """Send with a global pace limit and a hard stop while Telegram has us muted."""
+    global _BOT_FLOOD_UNTIL, _BOT_LAST_SEND
+    if time.time() < _BOT_FLOOD_UNTIL:
+        return False
+    async with _BOT_SEND_LOCK:
+        now = time.time()
+        if now < _BOT_FLOOD_UNTIL:
+            return False
+        gap = _BOT_LAST_SEND + _BOT_SEND_GAP - now
+        if gap > 0:
+            await asyncio.sleep(gap)
+        try:
+            await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+            _BOT_LAST_SEND = time.time()
+            return True
+        except Exception as e:
+            ra = getattr(e, "retry_after", None)
+            if ra is None:
+                ra = getattr(e, "seconds", None)
+            if ra:
+                _BOT_FLOOD_UNTIL = time.time() + int(ra) + 5
+                logger.error("BOT MUTED by Telegram for %ss — notifications paused", int(ra))
+            else:
+                logger.debug("send_guarded failed %s: %s", chat_id, e)
+            return False
+
+
 async def send_alert(bot, user_id, message):
     try:
         await bot.send_message(chat_id=user_id,
@@ -974,21 +1015,15 @@ async def notify_progress(bot, user_id, text):
         if t and t not in targets:
             targets.append(t)
     for t in targets:
-        try:
-            await bot.send_message(chat_id=t, text=text,
-                parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        except Exception as e:
-            logger.debug(f"notify_progress to {t} failed: {e}")
+        await send_guarded(bot, t, text,
+                           parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 async def notify_owner(bot, text):
     """Send an event log to the bot owner only."""
     if not OWNER_ID:
         return
-    try:
-        await bot.send_message(chat_id=OWNER_ID, text=text,
-            parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    except Exception as e:
-        logger.debug(f"notify_owner failed: {e}")
+    await send_guarded(bot, OWNER_ID, text,
+                       parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 def esc(text):
     return html.escape(str(text))
@@ -1482,10 +1517,11 @@ def menu_logs_text(ud, user_id):
         "ONLINE" if _st.get("available") else "OFFLINE",
         _st.get("keys", 0), _st.get("pending", 0), _st.get("namespace")))
     body = "\n".join("<code>%s</code>" % html.escape(x) for x in lines) if lines else "<i>No activity yet.</i>"
-    return ("📈  <b>LIVE LOGS</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            "<b>Recent activity</b>\n%s\n\n"
-            "<b>Diagnostics</b>\n%s" % (body, "\n".join(html.escape(x) for x in diag)))
+    return (ui_header("📈", "LIVE LOGS", "Activity + engine diagnostics") + "\n\n" +
+            "<b>RECENT ACTIVITY</b>\n" +
+            "<blockquote expandable>%s</blockquote>" % body + "\n" +
+            "<b>DIAGNOSTICS</b>\n" +
+            ui_pre([x for x in diag]))
 
 def features_menu():
     return InlineKeyboardMarkup([
@@ -1856,46 +1892,47 @@ async def show_dashboard(update, context):
         if not acc_lines:
             acc_lines.append("     <i>No accounts added</i>")
         rejoin_line = "🟢  RUNNING" if r_live else ("🟡  INTERRUPTED" if r.get("running") else "🔴  STOPPED")
+        workers = ", ".join("%s:%s" % (w.get("acc", "?"), w.get("state", "?"))
+                           for w in (r.get("workers") or {}).values()) or "—"
+        batch_total = int(r.get("total_batches") or 0) or 1
+        batch_done = int(r.get("current_batch") or 0)
         txt = (
-            "📊  <b>CONTROL CENTER</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            "👤  <b>ACCOUNTS</b>  —  %d active / %d total\n%s\n\n"
-            "🔄  <b>REJOIN</b>  —  %s\n"
-            "     ✅ %d joined   ↩️ %d left   ⚠️ %d failed\n"
-            "     📋 %d groups   🚫 %d blocked   🔄 %s cycles\n"
-            "     📂 %s  •  📦 %s  •  🔁 cycle %s\n"
-            "     👥 workers: %s\n"
-            "     💓 %s%s\n\n"
-            "👥  <b>SCRAPER</b>  —  %s%s\n"
-            "     🔎 %s  •  source: %s\n"
-            "     👤 %d scraped   📥 %d pending\n"
-            "     ✅ %d added  ❌ %d failed  ⏭️ %d skipped\n"
-            "     ♻️ %s\n\n"
-            "🚨  <b>BANNING</b>  —  %s\n"
-            "     📋 %d reports\n\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "⏱️  Uptime: %s"
-            % (active_count, acc_count, "\n".join(acc_lines),
-               rejoin_line,
-               r.get("joined_count", 0), r.get("left_count", 0), r.get("failed_count", 0),
-               len(r.get("approved", [])), len(r.get("blacklist", [])),
-               ("∞" if r.get("cycles", 0) == 0 else r.get("cycles", 0)),
-               html.escape(rejoin_folder_label(ud)),
-               ("whole" if int(r.get("batch_size") or 0) == 0 else "%d/batch" % int(r["batch_size"])),
-               r.get("cycle_no", 0),
-               (", ".join("%s:%s" % (w.get("acc", "?"), w.get("state", "?")) for w in (r.get("workers") or {}).values()) or "—"),
-               (r.get("last_heartbeat") or "—"),
-               ("   ⚠️ <code>%s</code>" % html.escape(str(r.get("last_error"))[:100]) if r.get("last_error") else ""),
-               ("🟢 RUNNING" if s_live else "🔴 STOPPED"),
-               ("  +  ➕ ADDING" if s.get("add_running") else ""),
-               {"all": "👥 All members", "girls": "👩 Only girls", "active": "🔥 Active"}.get(s.get("member_mode", "all"), "👥 All members"),
-               (s.get("source_used") or "—"),
-               s.get("scraped", 0), add_pending,
-               s.get("add_added", 0), s.get("add_failed", 0), s.get("add_skipped", 0),
-               (", ".join("…%s=%d" % (k, v) for k, v in (s.get("per_acc") or {}).items()) or "—"),
-               ("🟢 RUNNING" if b.get("running") else "🔴 STOPPED"),
-               len(b.get("reports", [])),
-               get_uptime())
+            ui_header("📊", "CONTROL CENTER", "Live status • accounts • engines") + "\n\n" +
+            "<b>👤  ACCOUNTS</b>  " + ("🟢" if active_count else "🔴") + "\n" +
+            ui_pre(["ACTIVE      %d / %d" % (active_count, acc_count)] +
+                   acc_lines) + "\n\n" +
+            "<b>🔄  REJOIN</b>  " + ui_status(r_live, r.get("running")) + "\n" +
+            ui_pre([
+                "JOINED      %d" % int(r.get("joined_count", 0)),
+                "LEFT        %d" % int(r.get("left_count", 0)),
+                "FAILED      %d" % int(r.get("failed_count", 0)),
+                "GROUPS      %d   blocked %d" % (len(r.get("approved", [])), len(r.get("blacklist", []))),
+                "FOLDER      %s" % rejoin_folder_label(ud),
+                "BATCH SIZE  %s" % ("whole folder" if int(r.get("batch_size") or 0) == 0
+                                    else "%d groups" % int(r["batch_size"])),
+                "CYCLE       %s / %s" % (r.get("cycle_no", 0),
+                                         "∞" if r.get("cycles", 0) == 0 else r.get("cycles", 0)),
+                "WORKERS     %s" % workers,
+                "HEARTBEAT   %s" % (r.get("last_heartbeat") or "—"),
+            ]) + "\n" +
+            "<b>BATCH</b>  " + ui_progress(batch_done, batch_total) +
+            (("\n" + ui_quote(["⚠️  <code>%s</code>" % esc(str(r.get("last_error"))[:140])], expandable=True))
+             if r.get("last_error") else "") + "\n\n" +
+            "<b>👥  SCRAPER</b>  " + ui_status(s_live, s.get("running")) +
+            ("  •  <b>ADDING</b>" if s.get("add_running") else "") + "\n" +
+            ui_pre([
+                "CATEGORY    %s" % {"all": "All members", "girls": "Only girls",
+                                    "active": "Active"}.get(s.get("member_mode", "all"), "All members"),
+                "SOURCE      %s" % ((s.get("source_used") or "—")[:30]),
+                "SCRAPED     %d   pending %d" % (int(s.get("scraped", 0)), add_pending),
+                "ADDED       %d   failed %d   skipped %d" % (
+                    s.get("add_added", 0), s.get("add_failed", 0), s.get("add_skipped", 0)),
+                "PER ACC     %s" % (", ".join("…%s=%d" % (k, v) for k, v in (s.get("per_acc") or {}).items()) or "—"),
+            ]) + "\n\n" +
+            "<b>🚨  BANNING</b>  " + ui_status(task_alive(user_id, "banning"), b.get("running")) + "\n" +
+            ui_pre(["REPORTS     %d" % len(b.get("reports", [])),
+                    "UPTIME      %s" % get_uptime(),
+                    "NOTIFY      %s" % ("OK" if not bot_flood_remaining() else "MUTED %dm" % (bot_flood_remaining()//60))])
         )
         await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
@@ -1925,31 +1962,34 @@ async def show_help(update, context):
 
     try:
         txt = (
-            "❓  <b>HELP & GUIDE</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            "📌  <b>Commands</b>\n"
-            "  /start   →  Open main menu\n"
-            "  /stats   →  Quick stats\n"
-            "  /cleanup →  Remove dead accounts\n"
-            "  /backup  →  Data zip download (accounts + groups)\n"
-            "  /restore →  Backup zip reply karke import\n"
-            "  /storage →  Telegram storage status / reconnect\n\n"
-            "📌  <b>Features</b>\n"
-            "  👤  <b>Accounts</b>    —  Add & manage your Telegram accounts\n"
-            "  🔄  <b>Rejoin</b>      —  Auto join/leave groups in cycles\n"
-            "  👥  <b>Scraper</b>     —  Scrape all / only-girls / active members\n"
-            "  👩  <b>Scrap Girls</b>  —  Filter & scrape Indian girl profiles\n"
-            "  ⚙️  <b>Group Manager</b> —  Admin actions, filters, antiflood, welcome, rules, invites\n"
-            "  🚨  <b>Banning</b>    —  AI-powered policy violation reviewer\n"
-            "  ⚙️  <b>Settings</b>    —  API, proxy, welcome message\n\n"
-            "📌  <b>Tips</b>\n"
-            "  •  Safe mode = human-like delays (5-10s)\n"
-            "  •  Set realistic gaps to avoid bans\n"
-            "  •  Multi-Acc = distributed: har account alag group, koi overlap nahi\n"
-            "  •  Scraper add = round-robin accounts; gap sirf success ke baad\n"
-            "  •  Scraper categories: All members, Only girls (keywords), Active members\n"
-            "  •  Use proxy for better security\n"
-            "━━━━━━━━━━━━━━━━━━"
+            ui_header("❓", "HELP & GUIDE", "Commands • modules • pro tips") + "\n\n" +
+            "<b>COMMANDS</b>\n" +
+            ui_pre([
+                "/start     main menu",
+                "/version   build info",
+                "/stats     quick counters",
+                "/storage   cloud DB status",
+                "/cleanup   remove dead sessions",
+                "/backup    export accounts + groups",
+                "/restore   import backup zip",
+            ]) + "\n" +
+            "<b>MODULES</b>\n" +
+            ui_quote([
+                "👤  <b>Accounts</b> — sessions, proxy, active toggle",
+                "🔄  <b>Rejoin</b> — folders, batches, distributed cycles",
+                "👥  <b>Scraper</b> — all / girls / active + bulk add",
+                "⚙️  <b>Group Manager</b> — admin, filters, antiflood, welcome",
+                "🚨  <b>Banning</b> — Groq AI policy review",
+                "☁️  <b>Cloud Storage</b> — Telegram channel database",
+            ], expandable=True) + "\n" +
+            "<b>PRO TIPS</b>\n" +
+            ui_quote([
+                "•  Safe mode = human-like 5-10s delays",
+                "•  Realistic gaps rakho, bans se bacho",
+                "•  Multi-Acc distributed hai — koi overlap nahi",
+                "•  Har pass ke baad assignment rotate hota hai",
+                "•  Restart ke baad task auto-resume + notify",
+            ])
         )
         await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙  Back", callback_data="back_main")]]))
@@ -2045,11 +2085,15 @@ def _folder_of(ud, link):
 
 
 async def _throttled_notify(shared, bot, user_id, phone, text):
-    """Collapse per-group messages so a 500-group run cannot flood Telegram."""
-    rec = shared["notify"].setdefault(phone, {"last": 0.0, "pending": ""})
-    rec["pending"] = text
+    """Collapse per-group messages into one global slot.
+
+    One Telegram chat = one slow lane. A 500-group run must never be able to
+    trigger a multi-hour bot flood again.
+    """
+    rec = shared["notify"].setdefault("__global__", {"last": 0.0, "pending": ""})
+    rec["pending"] = "%s\n<i>%s</i>" % (text, ("…%s" % phone[-4:]) if len(phone) >= 4 else "")
     now = time.time()
-    if now - rec["last"] >= 6.0:
+    if now - rec["last"] >= 20.0:
         rec["last"] = now
         payload = rec["pending"]
         rec["pending"] = ""
@@ -2061,11 +2105,12 @@ async def _rejoin_heartbeat(ud, shared, bot, user_id):
         rej = ud.data.get("rej", {})
         rej["last_heartbeat"] = datetime.now().strftime("%H:%M:%S")
         rej["workers"] = {p: dict(w) for p, w in shared.get("workers", {}).items()}
-        for phone, rec in list(shared.get("notify", {}).items()):
-            if rec.get("pending"):
+        now_n = time.time()
+        for _slot, rec in list(shared.get("notify", {}).items()):
+            if rec.get("pending") and now_n - rec.get("last", 0.0) >= 20.0:
                 payload = rec["pending"]
                 rec["pending"] = ""
-                rec["last"] = time.time()
+                rec["last"] = now_n
                 await safe_notify(bot, user_id, payload)
         try:
             ud.save()
@@ -2116,9 +2161,12 @@ async def _join_one_link(client, link, ecache):
                 return None, False, "Cannot resolve group", False
             return chat, already, "", False
         except FloodWaitError as e:
-            wait = int(e.seconds) + random.randint(1, 3)
+            wait = int(getattr(e, "seconds", 0) or 0) + random.randint(1, 3)
             logger.warning("FloodWait %ss on %s", wait, link)
-            # sleep in small chunks so heartbeat/stats stay alive
+            if wait > 900:
+                # Account-level flood: sideline this account, never freeze the whole engine.
+                return None, False, "FLOODWAIT %ds — account sidelined" % wait, True
+            # short flood: sleep in small chunks so heartbeat/stats stay alive
             left = wait
             while left > 0:
                 await asyncio.sleep(min(left, 15))
@@ -2390,6 +2438,16 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
                         await safe_notify(bot, user_id,
                             "♻️ <b>REBALANCE</b>\n%d groups baaki accounts me shift ho rahe hain."
                             % len(pending))
+                    elif pending and not alive:
+                        rej["resume_pending"] = True
+                        rej["resume_tries"] = 0
+                        rej["last_error"] = "all accounts sidelined (flood/connection)"
+                        ud.save()
+                        await safe_notify(bot, user_id,
+                            "⏸️ <b>ALL ACCOUNTS SIDELINED</b>\n"
+                            "Telegram ne sabhi accounts ko temporarily rok diya.\n"
+                            "Engine 10 minute baad khud retry karega — data safe hai.")
+                        break
                 # apply blacklist drops to every list
                 for link in list(shared["drop"]):
                     if link in rej.get("approved", []):
@@ -2449,12 +2507,15 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
             pass
         rej["last_stop_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         rej["workers"] = {}
-        rej["running"] = True if crashed else False
+        retry = bool(rej.get("resume_pending"))
+        rej["running"] = True if (crashed or retry) else False
         ud.save()
         if user_id in active_tasks:
             active_tasks[user_id].pop("rej", None)
         if crashed:
-            asyncio.create_task(_rejoin_delayed_restart(user_id, bot))
+            asyncio.create_task(_rejoin_delayed_restart(user_id, bot, 10))
+        elif retry:
+            asyncio.create_task(_rejoin_delayed_restart(user_id, bot, 600))
 
 
 async def rejoin_cycle_task(user_id, phone, bot, groups_override=None, slot=0, total=1):
@@ -2466,12 +2527,24 @@ def rejoin_running(user_id):
     return task_alive(user_id, "rej")
 
 
-async def _rejoin_delayed_restart(user_id, bot):
-    await asyncio.sleep(10)
+async def _rejoin_delayed_restart(user_id, bot, delay=10):
+    try:
+        delay = max(3, int(delay))
+    except Exception:
+        delay = 10
+    await asyncio.sleep(delay)
     ud = get_user_data(user_id)
-    if ud.data.get("rej", {}).get("running") and not task_alive(user_id, "rej"):
+    rej = ud.data.get("rej", {})
+    if (rej.get("running") or rej.get("resume_pending")) and not task_alive(user_id, "rej"):
         ok, msg = await start_rejoin(user_id, bot)
-        if not ok:
+        if ok:
+            rej["resume_pending"] = False
+            rej["resume_tries"] = 0
+            ud.save()
+            logger.info("delayed rejoin restart OK for %s: %s", user_id, msg)
+        else:
+            rej["resume_tries"] = int(rej.get("resume_tries") or 0) + 1
+            ud.save()
             logger.warning("delayed rejoin restart failed for %s: %s", user_id, msg)
 
 
@@ -4367,14 +4440,50 @@ async def button_handler(update, context):
         elif data == "menu_help":
             await show_help(update, context)
         elif data == "menu_settings":
-            await query.edit_message_text("⚙️  <b>SETTINGS</b>\n━━━━━━━━━━━━━━━━━━",
-                parse_mode=ParseMode.HTML, reply_markup=settings_menu())
+            api_set = bool(ud.data.get("api_id") and ud.data.get("api_hash"))
+            proxy = ud.data.get("proxy") or {}
+            auth_users = ud.data.get("auth_users") or []
+            txt = (
+                ui_header("⚙️", "SETTINGS", "Credentials • proxy • access control") + "\n\n" +
+                ui_pre([
+                    "API CREDS    %s" % ("CONFIGURED" if api_set else "NOT SET"),
+                    "PROXY        %s" % ("ON" if proxy else "OFF"),
+                    "AUTH USERS   %d" % len(auth_users),
+                    "STORAGE      %s" % ("ONLINE" if STORAGE.status().get("available") else "OFFLINE"),
+                    "UPTIME       %s" % get_uptime(),
+                    "NOTIFY       %s" % ("OK" if not bot_flood_remaining() else "MUTED %dm" % (bot_flood_remaining()//60)),
+                ]) + "\n" +
+                ui_quote([
+                    "🔑  <b>API Credentials</b> — Telegram API_ID / API_HASH",
+                    "🌐  <b>Proxy</b> — SOCKS5 / HTTP for all accounts",
+                    "👋  <b>Welcome</b> — group join welcome message",
+                    "👥  <b>Authorized</b> — extra users allowed to use bot",
+                    "🔄  <b>Restart</b> — soft restart, active tasks survive",
+                ], expandable=True)
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=settings_menu())
             log_activity(user_id, "Opened settings")
 
         # Features
         elif data == "menu_features":
-            await query.edit_message_text("🧩  <b>FEATURES</b>\n━━━━━━━━━━━━━━━━━━\nExtra tools & utilities:",
-                parse_mode=ParseMode.HTML, reply_markup=features_menu())
+            s_cfg = ud.data.get("scraper", {})
+            txt = (
+                ui_header("🧩", "FEATURES", "Extra tools & growth utilities") + "\n\n" +
+                "<b>🗂️  Scraper Hub</b>  " + ui_status(task_alive(user_id, "scraper"), s_cfg.get("running")) + "\n" +
+                ui_pre([
+                    "MEMBER     scraped %d  •  pending %d" % (s_cfg.get("scraped", 0), len(s_cfg.get("pending", []))),
+                    "GIRLS      qty %d  •  sources %d" % (
+                        ud.data.get("scrap_girls", {}).get("qty", 50),
+                        len(ud.data.get("scrap_girls", {}).get("sources", []))),
+                ]) + "\n" +
+                "<b>⚙️  Group Manager</b>  " + ("🟢 configured" if ud.data.get("gm", {}).get("group_id") else "🔴 not set") + "\n" +
+                ui_quote([
+                    "🗂️  Scraper Hub — members, girls, active users",
+                    "⚙️  Group Manager — admin, filters, antiflood, welcome",
+                    "🚨  AI Banning — policy violation review",
+                ])
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=features_menu())
             log_activity(user_id, "Opened features menu")
         elif data == "scraper_help":
             await query.edit_message_text(
@@ -4418,38 +4527,72 @@ async def button_handler(update, context):
                 "   automatically resume hota hai (watchdog).",
                 parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙  Back", callback_data="scraper_hub")]]))
         elif data == "scraper_hub":
-            await query.edit_message_text(
-                "🗂️  <b>SCRAPER HUB</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                "Choose a scraper module:",
-                parse_mode=ParseMode.HTML, reply_markup=scraper_hub_menu())
+            s_cfg = ud.data.get("scraper", {})
+            sg = ud.data.get("scrap_girls", {})
+            txt = (
+                ui_header("🗂️", "SCRAPER HUB", "Member • girls • bulk add pipeline") + "\n\n" +
+                ui_pre([
+                    "MEMBER SCRAPER   %s" % ("RUNNING" if task_alive(user_id, "scraper") else "STOPPED"),
+                    "ADD QUEUE        %d pending" % len(s_cfg.get("pending", [])),
+                    "GIRLS SCRAPER    %s" % ("RUNNING" if task_alive(user_id, "scrap_girls") else "STOPPED"),
+                    "SOURCES          %d" % len(sg.get("sources", [])),
+                    "ACCOUNTS         %d active" % len([p for p in ud.data.get("acc", {}) if ud.data["acc"][p].get("active", True)]),
+                ]) + "\n" +
+                ui_quote([
+                    "👥  <b>Member Scraper</b> — All / Girls / Active categories",
+                    "👩  <b>Girls Scraper</b> — multi-source, name filter",
+                    "📊  <b>Dashboard</b> — live counters & CPU telemetry",
+                    "➕  <b>Add pipeline</b> — round-robin accounts, gap after success",
+                ], expandable=True)
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=scraper_hub_menu())
             log_activity(user_id, "Opened scraper hub")
         elif data == "scraper_dashboard":
             s = ud.data["scraper"]
             sg = ud.data["scrap_girls"]
+            s_live = task_alive(user_id, "scraper")
+            sg_live = task_alive(user_id, "scrap_girls")
+            pend = len(s.get("pending", []))
+            mode = {"all": "👥 All members", "girls": "👩 Only girls", "active": "🔥 Active"}.get(
+                s.get("member_mode", "all"), "👥 All members")
+            per_acc = ", ".join("…%s=%d" % (k, v) for k, v in (s.get("per_acc") or {}).items()) or "—"
             txt = (
-                "📊  <b>SCRAPER DASHBOARD</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                "👥  <b>Member Scraper</b>\n"
-                f"  Status:   {'🟢  RUNNING' if s['running'] else '🔴  STOPPED'}\n"
-                f"  Target:   {s['target'][:25] or 'Not set'}\n"
-                f"  Scrape:   { {'all':'👥 All members','girls':'👩 Only girls','active':'🔥 Active'}.get(s.get('member_mode','all'),'All') }\n"
-                f"  Source:   {s.get('source_used') or '—'}  •  found {s.get('found_total', 0)}\n"
-                f"  Mode:     {'ADD' if s.get('mode','send')=='add' else 'SEND'}\n"
-                f"  Scraped:  {s['scraped']}  (pending {len(s.get('pending', []))})\n"
-                f"  Add:      ✅ {s.get('add_added',0)}  ❌ {s.get('add_failed',0)}  ⏭️ {s.get('add_skipped',0)}\n"
-                f"  Accounts: {', '.join('…%s=%d' % (k,v) for k,v in (s.get('per_acc') or {}).items()) or '—'}\n"
-                f"  Gap:      {s['gap']}s\n\n"
-                "👩  <b>Girls Scraper</b>\n"
-                f"  Status:   {'🟢  RUNNING' if sg['running'] else '🔴  STOPPED'}\n"
-                f"  Qty:      {sg['qty']}\n"
-                f"  Scraped:  {sg['scraped']}\n"
-                f"  Sources:  {len(sg['sources'])}\n\n"
-                "⚡  <b>CPU Throttle:</b>  {:d}%\n"
-                "🗑️  <b>Cache:</b>  auto-cleaned on startup"
-            ).format(int(cpu_load()))
+                ui_header("📊", "SCRAPER DASHBOARD", "Live member + girls pipeline telemetry") + "\n\n" +
+                "<b>MEMBER SCRAPER</b>  " + ui_status(s_live, s.get("running")) + "\n" +
+                ui_pre([
+                    "TARGET      %s" % ((s.get("target") or "not set")[:38]),
+                    "DELIVERY    %s" % ((s.get("delivery") or "not set")[:38]),
+                    "CATEGORY    %s" % mode,
+                    "MODE        %s" % ("ADD to group" if s.get("mode", "send") == "add" else "SEND message"),
+                    "SOURCE      %s" % ((s.get("source_used") or "—")[:30]),
+                    "FOUND       %d" % int(s.get("found_total", 0)),
+                    "SCRAPED     %d" % int(s.get("scraped", 0)),
+                    "PENDING     %d" % pend,
+                    "GAP         %ss" % int(s.get("gap", 3) or 3),
+                ]) + "\n" +
+                "<b>ADD QUEUE</b>  " + ui_progress(s.get("add_added", 0), max(1, int(s.get("add_added", 0)) + pend)) + "\n" +
+                ui_quote([
+                    "✅  Added   <b>%d</b>     ❌  Failed   <b>%d</b>     ⏭️  Skipped   <b>%d</b>"
+                    % (s.get("add_added", 0), s.get("add_failed", 0), s.get("add_skipped", 0)),
+                    "👥  Per account   <b>%s</b>" % esc(per_acc),
+                ]) + "\n\n" +
+                "<b>GIRLS SCRAPER</b>  " + ui_status(sg_live, sg.get("running")) + "\n" +
+                ui_pre([
+                    "QUANTITY    %d" % int(sg.get("qty", 50)),
+                    "SCRAPED     %d" % int(sg.get("scraped", 0)),
+                    "SOURCES     %d" % len(sg.get("sources", [])),
+                    "NAME FILTER %s" % ("ON" if sg.get("name_filter", True) else "OFF"),
+                ]) + "\n" +
+                "<b>PROGRESS</b>  " + ui_progress(sg.get("scraped", 0), max(1, int(sg.get("qty", 50)))) + "\n\n" +
+                ui_quote([
+                    "⚡  CPU throttle   <b>%d%%</b>" % int(cpu_load()),
+                    "🗑️  Cache auto-clean on startup",
+                ])
+            )
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙  Back", callback_data="scraper_hub")]]))
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄  Refresh", callback_data="scraper_dashboard")],
+                    [InlineKeyboardButton("🔙  Back", callback_data="scraper_hub")]]))
             log_activity(user_id, "Viewed scraper dashboard")
         elif data == "sg_sources":
             sg = ud.data["scrap_girls"]
@@ -4478,32 +4621,58 @@ async def button_handler(update, context):
             log_activity(user_id, "Cleared scrap girls sources")
         elif data == "menu_scraper":
             s = ud.data["scraper"]
-            status = "🟢  RUNNING" if s["running"] else "🔴  STOPPED"
-            await query.edit_message_text(
-                "👥  <b>MEMBER SCRAPER</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"Status:  {status}\n"
-                f"🎯  Target:   {s['target'][:30] if s['target'] else 'Not set'}\n"
-                f"📤  Delivery: {s['delivery'][:30] if s['delivery'] else 'Not set'}\n"
-                f"🔀  Mode:     {'ADD to group' if s.get('mode','send')=='add' else 'SEND as message'}\n"
-                f"👤  Scraped:  {s['scraped']}   📦 Pending: {len(s.get('pending', []))}\n"
-                f"➕  Add task: {'🟢 RUNNING' if s.get('add_running') else '🔴 STOPPED'}\n"
-                f"⏱️  Gap:      {s['gap']}s",
-                parse_mode=ParseMode.HTML, reply_markup=scraper_menu(ud))
+            mode = {"all": "👥 All members", "girls": "👩 Only girls", "active": "🔥 Active"}.get(
+                s.get("member_mode", "all"), "👥 All members")
+            ug = int(s.get("user_gap", 60) or 60)
+            ug_label = "%dm" % (ug // 60) if ug >= 60 else "%ds" % ug
+            txt = (
+                ui_header("👥", "MEMBER SCRAPER", "Category scrape → delivery / add pipeline") + "\n\n" +
+                ui_status(task_alive(user_id, "scraper"), s.get("running")) + "\n" +
+                ui_pre([
+                    "TARGET      %s" % ((s.get("target") or "not set")[:36]),
+                    "DELIVERY    %s" % ((s.get("delivery") or "not set")[:36]),
+                    "CATEGORY    %s" % mode,
+                    "MODE        %s" % ("ADD to group" if s.get("mode", "send") == "add" else "SEND as message"),
+                    "SCRAPED     %d" % int(s.get("scraped", 0)),
+                    "PENDING     %d" % len(s.get("pending", [])),
+                    "ADD TASK    %s" % ("RUNNING" if s.get("add_running") else "STOPPED"),
+                    "BATCH GAP   %ss" % int(s.get("gap", 3) or 3),
+                    "USER GAP    %s" % ug_label,
+                ]) + "\n" +
+                "<b>QUEUE</b>  " + ui_progress(
+                    s.get("add_added", 0), max(1, int(s.get("add_added", 0)) + len(s.get("pending", [])))) + "\n" +
+                ui_quote([
+                    "🎯  Target = source group  •  📤 Delivery = destination",
+                    "🔀  Add mode group me direct add karta hai",
+                    "⏱️  Gap sirf success ke baad lagta hai",
+                ], expandable=True)
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=scraper_menu(ud))
             log_activity(user_id, "Opened scraper menu")
 
         # Group Manager
         elif data == "menu_gm":
             gm = ud.data["gm"]
             gid = gm.get("group_id", 0)
-            await query.edit_message_text(
-                "⚙️  <b>GROUP MANAGER</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"🏷️  Group: {gm.get('group_title','Not set')[:30]}\n"
-                f"🆔  ID: {gid if gid else 'Not set'}\n"
-                f"👤  Notify: {'ON' if gm.get('notify',True) else 'OFF'}\n"
-                f"📩  JoinReply: {'ON' if gm.get('join_reply',True) else 'OFF'}",
-                parse_mode=ParseMode.HTML, reply_markup=gm_menu(ud))
+            af = bool(gm.get("antiflood", {}))
+            txt = (
+                ui_header("⚙️", "GROUP MANAGER", "Admin actions • protection • automation") + "\n\n" +
+                ui_pre([
+                    "GROUP       %s" % ((gm.get("group_title") or "not set")[:34]),
+                    "GROUP ID    %s" % (gid if gid else "not set"),
+                    "ACCOUNT     %s" % ("ready" if get_gm_client(ud) else "no active account"),
+                    "NOTIFY      %s" % ("ON" if gm.get("notify", True) else "OFF"),
+                    "JOIN REPLY  %s" % ("ON" if gm.get("join_reply", True) else "OFF"),
+                ]) + "\n" +
+                ui_quote([
+                    "🛠️  <b>Admin</b> — ban, kick, mute, promote, pin, ban list",
+                    "🛡️  <b>Protection</b> — filters, antiflood, media/link/bio",
+                    "⚙️  <b>Settings</b> — welcome, rules, invite, group info",
+                    "🚫  <b>Filters</b>  <b>%d</b> words     🌊  <b>Antiflood</b>  %s"
+                    % (len(gm.get("filters", [])), "ON" if af else "OFF"),
+                ])
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=gm_menu(ud))
             log_activity(user_id, "Opened group manager")
         elif data == "gm_set":
             await query.edit_message_text("🏷️  <b>SET GROUP</b>\n━━━━━━━━━━━━━━━━━━\nSend group ID or link:",
@@ -4536,22 +4705,59 @@ async def button_handler(update, context):
         # GM Sub-menus
         elif data == "gm_admin":
             gm = ud.data["gm"]
-            txt = ("🛠️  <b>ADMIN ACTIONS</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-                   f"🏷️  {gm.get('group_title','N/A')}\n"
-                   f"🆔  {gm.get('group_id',0) or 'Not set'}")
+            txt = (
+                ui_header("🛠️", "ADMIN ACTIONS", "Moderate members in the selected group") + "\n\n" +
+                ui_pre([
+                    "GROUP       %s" % ((gm.get("group_title") or "n/a")[:34]),
+                    "GROUP ID    %s" % (gm.get("group_id", 0) or "not set"),
+                    "ACCOUNT     %s" % ("ready" if get_gm_client(ud) else "no active account"),
+                ]) + "\n" +
+                ui_quote([
+                    "🚫  Ban / ✅  Unban",
+                    "👢  Kick  /  🔇  Mute  /  🔊  Unmute",
+                    "⭐  Promote  /  ⬇️  Demote  /  📌  Pin",
+                    "📋  Ban list — live group banned users",
+                ], expandable=True)
+            )
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=gm_admin_menu())
             log_activity(user_id, "Opened GM admin")
         elif data == "gm_protection":
             gm = ud.data["gm"]
-            txt = ("🛡️  <b>PROTECTION</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-                   "Configure filters, antiflood & warns:")
+            af = gm.get("antiflood", {}) or {}
+            txt = (
+                ui_header("🛡️", "PROTECTION", "Auto-moderation & anti-spam rules") + "\n\n" +
+                ui_pre([
+                    "FILTERS       %d words" % len(gm.get("filters", [])),
+                    "ANTIFLOOD     %s" % ("ON" if af else "OFF"),
+                    "AF MSGS       %d" % int(gm.get("antiflood_msgs", 5) or 5),
+                    "AF INTERVAL   %ds" % int(gm.get("antiflood_interval", 3) or 3),
+                    "WARN MAX      %d" % int(gm.get("warn_max", 3) or 3),
+                    "MEDIA FILTER  %s" % ("ON" if gm.get("media_filter") else "OFF"),
+                    "LINK FILTER   %s" % ("ON" if gm.get("link_filter") else "OFF"),
+                    "BIO FILTER    %s" % ("ON" if gm.get("bio_filter") else "OFF"),
+                ]) + "\n" +
+                ui_quote(["Filters, antiflood aur media/link/bio rules yahin se control hote hain."])
+            )
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=gm_protection_menu(ud))
             log_activity(user_id, "Opened GM protection")
         elif data == "gm_settings":
             gm = ud.data["gm"]
-            txt = ("⚙️  <b>GROUP SETTINGS</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-                   f"🏷️  {gm.get('group_title','N/A')}\n"
-                   f"🆔  {gm.get('group_id',0) or 'Not set'}")
+            txt = (
+                ui_header("⚙️", "GROUP SETTINGS", "Welcome, rules, invite & info") + "\n\n" +
+                ui_pre([
+                    "GROUP        %s" % ((gm.get("group_title") or "n/a")[:34]),
+                    "GROUP ID     %s" % (gm.get("group_id", 0) or "not set"),
+                    "WELCOME      %s" % ("ON" if gm.get("welcome_enabled") else "OFF"),
+                    "RULES        %s" % ("ON" if gm.get("rules_enabled") else "OFF"),
+                    "JOIN REPLY   %s" % ("ON" if gm.get("join_reply", True) else "OFF"),
+                ]) + "\n" +
+                ui_quote([
+                    "👋  Welcome message — {name} aur {title} placeholders",
+                    "📜  Rules — group rules text",
+                    "🔗  Invite — export invite link",
+                    "ℹ️  Info — live title, members, link",
+                ], expandable=True)
+            )
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=gm_settings_menu(ud))
             log_activity(user_id, "Opened GM settings")
         elif data == "gm_welcome_toggle":
@@ -4761,16 +4967,23 @@ async def button_handler(update, context):
         # Scrap Girls
         elif data == "menu_scrap_girls":
             sg = ud.data["scrap_girls"]
-            status = "🟢  RUNNING" if sg["running"] else "🔴  STOPPED"
-            await query.edit_message_text(
-                "👩  <b>SCRAP GIRLS</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"Status:  {status}\n"
-                f"👤  Qty:     {sg['qty']}\n"
-                f"⏱️  Delay:   {sg['delay']}s\n"
-                f"✅  Scraped: {sg['scraped']}\n"
-                f"📂  Sources: {len(sg['sources'])}",
-                parse_mode=ParseMode.HTML, reply_markup=scrap_girls_menu(ud))
+            txt = (
+                ui_header("👩", "GIRLS SCRAPER", "Multi-source collection + name filter") + "\n\n" +
+                ui_status(task_alive(user_id, "scrap_girls"), sg.get("running")) + "\n" +
+                ui_pre([
+                    "QUANTITY    %d" % int(sg.get("qty", 50)),
+                    "DELAY       %ss" % int(sg.get("delay", 3) or 3),
+                    "SCRAPED     %d" % int(sg.get("scraped", 0)),
+                    "SOURCES     %d" % len(sg.get("sources", [])),
+                    "NAME FILTER %s" % ("ON" if sg.get("name_filter", True) else "OFF"),
+                ]) + "\n" +
+                "<b>PROGRESS</b>  " + ui_progress(sg.get("scraped", 0), max(1, int(sg.get("qty", 50)))) + "\n" +
+                ui_quote([
+                    "📂  Sources me jitne groups add karoge, sabse collect hoga",
+                    "👩  Name filter feminine suffixes (ika, ita, ina, devi…) match karta hai",
+                ], expandable=True)
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=scrap_girls_menu(ud))
             log_activity(user_id, "Opened scrap girls menu")
         elif data == "sg_toggle":
             sg = ud.data["scrap_girls"]
@@ -4803,15 +5016,22 @@ async def button_handler(update, context):
                         parse_mode=ParseMode.HTML, reply_markup=scrap_girls_menu(ud))
         elif data == "sg_stats":
             sg = ud.data["scrap_girls"]
-            nf = "ON" if sg.get("name_filter", True) else "OFF"
-            txt = ("📊  <b>SCRAP GIRLS STATS</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-                   f"👤  Qty:     {sg['qty']}\n⏱️  Delay:   {sg['delay']}s\n"
-                   f"✅  Scraped: {sg['scraped']}\n"
-                   f"📂  Sources: {len(sg['sources'])}\n"
-                   f"👩  Filter:  {nf}\n"
-                   f"🔄  Status:  {'🟢  RUNNING' if sg['running'] else '🔴  STOPPED'}")
+            txt = (
+                ui_header("📊", "GIRLS SCRAPER STATS", "Collection telemetry") + "\n\n" +
+                ui_status(task_alive(user_id, "scrap_girls"), sg.get("running")) + "\n" +
+                ui_pre([
+                    "QUANTITY    %d" % int(sg.get("qty", 50)),
+                    "DELAY       %ss" % int(sg.get("delay", 3) or 3),
+                    "SCRAPED     %d" % int(sg.get("scraped", 0)),
+                    "SOURCES     %d" % len(sg.get("sources", [])),
+                    "NAME FILTER %s" % ("ON" if sg.get("name_filter", True) else "OFF"),
+                ]) + "\n" +
+                "<b>PROGRESS</b>  " + ui_progress(sg.get("scraped", 0), max(1, int(sg.get("qty", 50))))
+            )
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙  Back", callback_data="menu_scrap_girls")]]))
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄  Refresh", callback_data="sg_stats")],
+                    [InlineKeyboardButton("🔙  Back", callback_data="menu_scrap_girls")]]))
             log_activity(user_id, "Viewed scrap girls stats")
         elif data == "sg_set_qty":
             await query.edit_message_text("👤  <b>SET QUANTITY</b>\n━━━━━━━━━━━━━━━━━━\nEnter number of members to scrape:",
@@ -4829,11 +5049,23 @@ async def button_handler(update, context):
 
         # Banning
         elif data == "menu_banning":
-            await query.edit_message_text(
-                "🚨  <b>AI BANNING SYSTEM</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                "Analyze groups/users/channels for policy violations using AI.",
-                parse_mode=ParseMode.HTML, reply_markup=banning_menu(ud))
+            b = ud.data.get("banning", {})
+            txt = (
+                ui_header("🚨", "AI BANNING SYSTEM", "Groq-powered policy violation review") + "\n\n" +
+                ui_status(task_alive(user_id, "banning"), b.get("running")) + "\n" +
+                ui_pre([
+                    "TARGET      %s" % ((b.get("target") or "not set")[:36]),
+                    "GROQ KEY    %s" % ("SET" if b.get("groq_api") else "NOT SET"),
+                    "SCAN LIMIT  %s" % (str(b.get("msg_limit", 5000))),
+                    "REPORTS     %d" % len(b.get("reports", [])),
+                ]) + "\n" +
+                ui_quote([
+                    "🎯  Target = group / user / channel",
+                    "🤖  Model messages ko scan karke violations flag karta hai",
+                    "📋  Har report review ke liye save hoti hai",
+                ], expandable=True)
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=banning_menu(ud))
             log_activity(user_id, "Opened banning menu")
         elif data == "ban_set_target":
             await query.edit_message_text("🎯  <b>SET TARGET</b>\n━━━━━━━━━━━━━━━━━━\nSend group link, username, or user ID:",
@@ -4865,14 +5097,25 @@ async def button_handler(update, context):
             return BAN_SCAN_COUNT
         elif data == "ban_status":
             b = ud.data["banning"]
-            txt = ("📊  <b>BANNING STATUS</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-                   f"🎯  Target:  {b['target'][:30] if b['target'] else 'Not set'}\n"
-                   f"🔑  Groq:    {'✅ Set' if b.get('groq_api') else '❌ Not set'}\n"
-                   f"📄  Msgs:    {b.get('msg_limit', 5000)}\n"
-                   f"🔄  Status:  {'🟢 Running' if b.get('running') else '🔴 Idle'}\n"
-                   f"📋  Reports: {len(b.get('reports',[]))}")
+            reports = b.get("reports", [])
+            txt = (
+                ui_header("📊", "BANNING STATUS", "Scan progress & report store") + "\n\n" +
+                ui_status(task_alive(user_id, "banning"), b.get("running")) + "\n" +
+                ui_pre([
+                    "TARGET      %s" % ((b.get("target") or "not set")[:36]),
+                    "GROQ        %s" % ("READY" if b.get("groq_api") else "NOT SET"),
+                    "SCAN LIMIT  %s" % str(b.get("msg_limit", 5000)),
+                    "REPORTS     %d" % len(reports),
+                    "LAST RUN    %s" % (b.get("last_run_at") or "—"),
+                ]) + "\n" +
+                (ui_quote(["🗂️  Recent reports"] + [
+                    "• <code>%s</code>" % esc(str(r)[:60]) for r in reports[-5:]
+                ], expandable=True) if reports else ui_quote(["Abhi koi report nahi hai."]))
+            )
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙  Back", callback_data="menu_banning")]]))
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄  Refresh", callback_data="ban_status")],
+                    [InlineKeyboardButton("🔙  Back", callback_data="menu_banning")]]))
         elif data == "ban_stop":
             b = ud.data["banning"]
             b["running"] = False; ud.save()
@@ -5115,23 +5358,30 @@ async def button_handler(update, context):
                 parse_mode=ParseMode.HTML)
         elif data == "rej_engine_info":
             rej = ud.data["rej"]
-            await query.edit_message_text(
-                "🧠  <b>REJOIN ENGINE v2</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                "<b>Distributed cycle</b>\n"
-                "Account 1 → group 1, account 2 → group 2 …\n"
-                "Koi 2 account same group me nahi.\n"
-                "Har pass ke baad assignment rotate hota hai,\n"
-                "isliye har account dheere-dheere har group cover karta hai.\n\n"
-                "<b>Auto-heal</b>\n"
-                "• Account fail → uska kaam baaki accounts me shift\n"
-                "• Bot restart → task khud resume\n"
-                "• FloodWait → heartbeat chalta rehta hai\n\n"
-                "Current: folder <b>%s</b> • batch <b>%s</b> • cycle <b>%s</b>"
-                % (html.escape(rejoin_folder_label(ud)),
-                   int(rej.get("batch_size") or 0) or "whole",
-                   rej.get("cycle_no", 0)),
-                parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+            txt = (
+                ui_header("🧠", "REJOIN ENGINE v2", "Distributed • rotating • self-healing") + "\n\n" +
+                ui_pre([
+                    "FOLDER      %s" % rejoin_folder_label(ud),
+                    "BATCH SIZE  %s" % ("whole folder" if int(rej.get("batch_size") or 0) == 0
+                                        else "%d groups" % int(rej["batch_size"])),
+                    "CYCLE       %s" % (rej.get("cycle_no", 0)),
+                    "ROTATION    %s" % (rej.get("rotation", 0)),
+                    "RETRY STATE %s" % ("pending" if rej.get("resume_pending") else "idle"),
+                ]) + "\n" +
+                ui_quote([
+                    "<b>Distributed pass</b>",
+                    "• Account 1 → group 1, Account 2 → group 2 …",
+                    "• Koi 2 account same group par nahi",
+                    "• Har pass ke baad assignment rotate hota hai",
+                    "",
+                    "<b>Self-healing</b>",
+                    "• Account fail → kaam baaki accounts me shift",
+                    "• Bot restart → task khud resume, notification ke saath",
+                    "• Long FloodWait → account sideline, engine chalta rehta hai",
+                    "• Sab accounts flooded → 10 min baad auto retry",
+                ], expandable=True)
+            )
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
 
         elif data == "rejoin_send_links":
             await query.edit_message_text("🔗  <b>ADD LINKS</b>\n━━━━━━━━━━━━━━━━━━\nSend Telegram links (one per line):\n\n<code>t.me/groupname</code>\n<code>https://t.me/+xyz</code>",
@@ -5211,21 +5461,66 @@ async def button_handler(update, context):
             await query.edit_message_reply_markup(reply_markup=rejoin_menu(ud))
         elif data == "rej_stats":
             r = ud.data["rej"]
+            failed = int(r.get("failed_count", 0) or 0)
+            warn = ""
+            if failed > 1000000:
+                warn = ("\n\n" + ui_quote([
+                    "⚠️  <b>Legacy inflated counter detected</b>",
+                    "failed count purane bug se inflate hua hai.",
+                    "Neeche <b>Reset Stats</b> dabao — links/folders safe rahenge.",
+                ]))
             txt = (
-                "📊  <b>REJOIN STATS</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"✅  Joined:     {r['joined_count']}\n"
-                f"↩️  Left:       {r['left_count']}\n"
-                f"⚠️  Failed:     {r.get('failed_count', 0)}\n"
-                f"📋  Approved:   {len(r['approved'])}\n"
-                f"🚫  Blacklist:  {len(r['blacklist'])}\n"
-                f"⏱️  Gap:        {format_gap(r['gap'])}\n"
-                f"🔄  Cycles:     {'∞' if r['cycles']==0 else r['cycles']}\n"
-                f"🕒  Last cycle: {r.get('last_cycle_at', '—')}"
+                ui_header("📊", "REJOIN STATS", "Lifetime counters & cycle state") + "\n\n" +
+                ui_pre([
+                    "JOINED      %d" % int(r.get("joined_count", 0)),
+                    "LEFT        %d" % int(r.get("left_count", 0)),
+                    "FAILED      %d" % failed,
+                    "APPROVED    %d" % len(r.get("approved", [])),
+                    "BLACKLIST   %d" % len(r.get("blacklist", [])),
+                    "GAP         %s" % format_gap(r.get("gap", 30)),
+                    "CYCLES      %s" % ("∞" if r.get("cycles", 0) == 0 else r.get("cycles", 0)),
+                    "LAST CYCLE  %s" % (r.get("last_cycle_at") or "—"),
+                    "HEARTBEAT   %s" % (r.get("last_heartbeat") or "—"),
+                ]) + warn
             )
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙  Back", callback_data="back_main")]]))
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄  Refresh", callback_data="rej_stats"),
+                     InlineKeyboardButton("♻️  Reset Stats", callback_data="rej_reset_stats")],
+                    [InlineKeyboardButton("🔙  Back", callback_data="menu_rejoin")]]))
             log_activity(user_id, "Viewed rejoin stats")
+        elif data == "rej_reset_stats":
+            await query.edit_message_text(
+                ui_header("♻️", "RESET STATS", "Counters zero honge") + "\n\n" +
+                ui_quote([
+                    "✅  Joined / Left / Failed counters reset honge",
+                    "📋  Approved links, folders aur blacklist <b>safe</b> rahenge",
+                    "🔄  Cycle aur batch numbers bhi reset honge",
+                ]) + "\n\n<i>Confirm karo?</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅  Yes, reset", callback_data="rej_reset_confirm")],
+                    [InlineKeyboardButton("🔙  Cancel", callback_data="rej_stats")]]))
+        elif data == "rej_reset_confirm":
+            r = ud.data["rej"]
+            r["joined_count"] = 0
+            r["left_count"] = 0
+            r["failed_count"] = 0
+            r["cycle_no"] = 0
+            r["current_batch"] = 0
+            r["total_batches"] = 0
+            r["rotation"] = 0
+            r["last_error"] = ""
+            ud.save()
+            log_activity(user_id, "Reset rejoin stats")
+            await query.edit_message_text(
+                ui_header("✅", "STATS RESET", "Counters clean") + "\n\n" +
+                ui_quote(["Joined, left aur failed counters 0 ho gaye.",
+                          "Links, folders aur blacklist untouched hain."]),
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📊  Stats", callback_data="rej_stats")],
+                    [InlineKeyboardButton("🔄  Rejoin", callback_data="menu_rejoin")]]))
         elif data == "rejoin_safe_toggle":
             ud.data["rej"]["safe_mode"] = not ud.data["rej"]["safe_mode"]
             ud.save()
@@ -6767,13 +7062,17 @@ async def stats_cmd(update, context):
     ud = get_user_data(update.effective_user.id)
     r = ud.data["rej"]
     txt = (
-        "📊  <b>QUICK STATS</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"👤  Accounts:    {len(ud.data['acc'])}\n"
-        f"✅  Rejoin Join: {r['joined_count']}\n"
-        f"❌  Rejoin Left: {r['left_count']}\n"
-        f"📋  Approved:    {len(r['approved'])}\n"
-        f"⏱️  Uptime:      {get_uptime()}"
+        ui_header("📊", "QUICK STATS", "Live snapshot") + "\n\n" +
+        ui_pre([
+            "ACCOUNTS    %d" % len(ud.data["acc"]),
+            "JOINED      %d" % int(r.get("joined_count", 0)),
+            "LEFT        %d" % int(r.get("left_count", 0)),
+            "FAILED      %d" % int(r.get("failed_count", 0)),
+            "APPROVED    %d" % len(r.get("approved", [])),
+            "FOLDERS     %d" % len(r.get("folders", [])),
+            "UPTIME      %s" % get_uptime(),
+        ]) + "\n" +
+        ui_quote(["Rejoin: <b>%s</b>" % ("LIVE" if rejoin_live(update.effective_user.id, ud) else "stopped")])
     )
     await update.message.reply_text(txt, parse_mode=ParseMode.HTML)
 
@@ -6902,11 +7201,20 @@ async def check_resume_tasks(app: Application):
             if was_running:
                 ok, msg = await start_rejoin(uid, app.bot)
                 if ok:
+                    rej["resume_pending"] = False
+                    rej["resume_tries"] = 0
                     notices.append("🔄 Rejoin: <b>auto-resumed</b> — " + html.escape(msg))
+                elif "already running" in msg.lower():
+                    notices.append("🔄 Rejoin: <b>still running</b> — " + html.escape(msg))
                 else:
-                    rej["running"] = False
+                    # Transient failure (flood / sessions warming up): keep the intent
+                    # and let the watchdog retry instead of dropping the task forever.
+                    rej["running"] = True
+                    rej["resume_pending"] = True
+                    rej["resume_tries"] = int(rej.get("resume_tries") or 0) + 1
+                    rej["last_error"] = msg
                     ud.save()
-                    notices.append("🔄 Rejoin: <b>not resumed</b> — " + html.escape(msg))
+                    notices.append("🔄 Rejoin: <b>retry scheduled</b> — " + html.escape(msg))
             # Modules that cannot safely auto-resume: clear the dead flag
             for mod, label in (("scraper", "👥 Member Scraper"),
                                ("scrap_girls", "👧 Girls Scraper"),
@@ -6929,6 +7237,16 @@ async def check_resume_tasks(app: Application):
                     parse_mode=ParseMode.HTML)
         except Exception as e:
             logger.error(f"Resume check for {uid}: {e}")
+            try:
+                ud = get_user_data(uid)
+                rej = ud.data.setdefault("rej", {})
+                rej["running"] = True
+                rej["resume_pending"] = True
+                rej["resume_tries"] = int(rej.get("resume_tries") or 0) + 1
+                rej["last_error"] = "%s: %s" % (type(e).__name__, str(e)[:160])
+                ud.save()
+            except Exception:
+                pass
 
 
 async def rejoin_watchdog(app: Application):
@@ -6942,15 +7260,31 @@ async def rejoin_watchdog(app: Application):
                     continue
                 rej = ud.data.get("rej", {})
                 if rej.get("running") and not task_alive(uid, "rej"):
+                    now_ts = time.time()
+                    if now_ts < float(rej.get("_watchdog_next") or 0):
+                        continue
                     ok, msg = await start_rejoin(uid, app.bot)
                     if ok:
+                        rej["resume_pending"] = False
+                        rej["resume_tries"] = 0
+                        rej["_watchdog_next"] = 0
+                        ud.save()
                         logger.warning("watchdog resumed rejoin for %s", uid)
                         await safe_notify(app.bot, uid,
                             "🛠️ <b>WATCHDOG</b>\nRejoin task dead tha — auto restart kar diya.\n" + html.escape(msg))
                     else:
-                        rej["running"] = False
+                        tries = int(rej.get("resume_tries") or 0) + 1
+                        rej["resume_tries"] = tries
+                        rej["resume_pending"] = True
+                        rej["last_error"] = msg
+                        rej["_watchdog_next"] = now_ts + min(600, 30 * tries)
                         ud.save()
-                        logger.warning("watchdog could not resume %s: %s", uid, msg)
+                        logger.warning("watchdog could not resume %s (try %d): %s", uid, tries, msg)
+                        if tries in (3, 10, 25):
+                            await safe_notify(app.bot, uid,
+                                "🛠️ <b>REJOIN RETRY %d</b>\nreason: <code>%s</code>\n"
+                                "Engine chalu rahega aur khud retry karta rahega."
+                                % (tries, html.escape(str(msg)[:140])))
         except Exception as e:
             logger.exception("rejoin watchdog error: %s", e)
         await asyncio.sleep(60)
@@ -7040,7 +7374,7 @@ def _start_keep_alive():
     class _Health(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path in ("/", "/health", "/healthz"):
-                body = b"ok"
+                body = ("ok %s" % BUILD_TAG).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain")
                 self.send_header("Content-Length", str(len(body)))
