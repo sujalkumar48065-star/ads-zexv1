@@ -141,7 +141,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v6.1-ALL"
+BUILD_TAG = "v6.2-LIVE"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -960,14 +960,19 @@ def log_activity(user_id, action):
         logger.error(f"Failed to buffer activity log: {e}")
 
 _BOT_FLOOD_UNTIL = 0.0
+_BOT_FLOOD_BY_CHAT = {}
 _BOT_LAST_SEND = 0.0
 _BOT_SEND_GAP = 1.1
 _BOT_SEND_LOCK = asyncio.Lock()
 
 
-def bot_flood_remaining():
+def bot_flood_remaining(chat_id=None):
+    """Seconds left on a Telegram 429 mute. Per-chat, so one muted chat
+    never silences the others."""
     try:
-        return max(0, int(_BOT_FLOOD_UNTIL - time.time()))
+        key = str(chat_id if chat_id is not None else OWNER_ID)
+        until = max(_BOT_FLOOD_BY_CHAT.get(key, 0.0), _BOT_FLOOD_UNTIL if chat_id is None else 0.0)
+        return max(0, int(until - time.time()))
     except Exception:
         return 0
 
@@ -975,11 +980,12 @@ def bot_flood_remaining():
 async def send_guarded(bot, chat_id, text, **kwargs):
     """Send with a global pace limit and a hard stop while Telegram has us muted."""
     global _BOT_FLOOD_UNTIL, _BOT_LAST_SEND
-    if time.time() < _BOT_FLOOD_UNTIL:
+    key = str(chat_id)
+    if time.time() < _BOT_FLOOD_BY_CHAT.get(key, 0.0):
         return False
     async with _BOT_SEND_LOCK:
         now = time.time()
-        if now < _BOT_FLOOD_UNTIL:
+        if now < _BOT_FLOOD_BY_CHAT.get(key, 0.0):
             return False
         gap = _BOT_LAST_SEND + _BOT_SEND_GAP - now
         if gap > 0:
@@ -993,8 +999,12 @@ async def send_guarded(bot, chat_id, text, **kwargs):
             if ra is None:
                 ra = getattr(e, "seconds", None)
             if ra:
-                _BOT_FLOOD_UNTIL = time.time() + int(ra) + 5
-                logger.error("BOT MUTED by Telegram for %ss — notifications paused", int(ra))
+                until = time.time() + int(ra) + 5
+                _BOT_FLOOD_BY_CHAT[key] = until
+                if chat_id == OWNER_ID:
+                    _BOT_FLOOD_UNTIL = until
+                logger.error("BOT MUTED chat %s for %ss — notifications paused",
+                             chat_id, int(ra))
             else:
                 logger.debug("send_guarded failed %s: %s", chat_id, e)
             return False
@@ -1932,7 +1942,7 @@ async def show_dashboard(update, context):
             "<b>🚨  BANNING</b>  " + ui_status(task_alive(user_id, "banning"), b.get("running")) + "\n" +
             ui_pre(["REPORTS     %d" % len(b.get("reports", [])),
                     "UPTIME      %s" % get_uptime(),
-                    "NOTIFY      %s" % ("OK" if not bot_flood_remaining() else "MUTED %dm" % (bot_flood_remaining()//60))])
+                    "NOTIFY      %s" % ("OK" if not bot_flood_remaining(user_id) else "MUTED %dm" % (bot_flood_remaining(user_id)//60))])
         )
         await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
@@ -4451,7 +4461,7 @@ async def button_handler(update, context):
                     "AUTH USERS   %d" % len(auth_users),
                     "STORAGE      %s" % ("ONLINE" if STORAGE.status().get("available") else "OFFLINE"),
                     "UPTIME       %s" % get_uptime(),
-                    "NOTIFY       %s" % ("OK" if not bot_flood_remaining() else "MUTED %dm" % (bot_flood_remaining()//60)),
+                    "NOTIFY       %s" % ("OK" if not bot_flood_remaining(user_id) else "MUTED %dm" % (bot_flood_remaining(user_id)//60)),
                 ]) + "\n" +
                 ui_quote([
                     "🔑  <b>API Credentials</b> — Telegram API_ID / API_HASH",
