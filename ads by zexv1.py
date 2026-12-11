@@ -136,7 +136,8 @@ load_api_config()
   GROUP_SET, GROUP_USER_INPUT, SCRAP_GIRLS_QTY, SCRAP_GIRLS_DELAY,
    GM_WELCOME, GM_RULES, GM_FILTER, GM_AF_MSGS, GM_AF_INT, GM_WARN_SET, BAN_GROQ, BAN_TARGET, BAN_SCAN_COUNT,
     BAN_REPORT_COUNT, BAN_REPORT_INTERVAL,
-     SCRAP_USER_GAP, SCRAP_DAILY_LIMIT, AUTH_USER_ADD, SCRAP_GIRL_KW) = range(41)
+     SCRAP_USER_GAP, SCRAP_DAILY_LIMIT, AUTH_USER_ADD, SCRAP_GIRL_KW,
+     FOLDER_NAME, FOLDER_SPLIT, FOLDER_BATCH, FOLDER_ADD) = range(45)
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
@@ -1171,7 +1172,10 @@ class UserData:
                 "safe_mode":False,"running":False,"joined_count":0,"left_count":0,
                 "include_discussions":True,"disc_gap":2,"auto_rejoin_on_kick":True,
                 "use_all_acc":False,"priority":False,"member_counts":{},"auto_approve":False,
-                "last_error":"","last_heartbeat":"","session_started":"","last_stop_at":""},
+                "last_error":"","last_heartbeat":"","session_started":"","last_stop_at":"",
+                "folders":[],"active_folder":"","batch_size":0,"rotation":0,
+                "cycle_no":0,"total_batches":0,"current_batch":0,
+                "cycle_started_at":"","failed_count":0},
             "scraper": {"target":"","delivery":"","gap":3,"running":False,"scraped":0,
                         "user_gap":60,"daily_limit":0,"scraped_today":0,"last_scrape_date":"",
                         "mode":"send","add_gap":20,"add_running":False,"pending":[],
@@ -1413,6 +1417,13 @@ def menu_logs_text(ud, user_id):
         diag.append("Heartbeat: %s" % r["last_heartbeat"])
     if r.get("last_error"):
         diag.append("Last error: %s" % str(r["last_error"])[:140])
+    diag.append("Folder: %s | batch: %s | cycle: %s" % (
+        rejoin_folder_label(ud),
+        int(r.get("batch_size") or 0) or "whole",
+        r.get("cycle_no", 0)))
+    if r.get("workers"):
+        diag.append("Workers: " + ", ".join(
+            "%s=%s" % (w.get("acc", "?"), w.get("state", "?")) for w in r["workers"].values()))
     for ph, reason in list(CLIENT_ERRORS.items())[:3]:
         diag.append("acct …%s: %s" % (ph[-4:], str(reason)[:90]))
     _st = STORAGE.status()
@@ -1446,33 +1457,110 @@ def accounts_menu(ud):
     btns.append([InlineKeyboardButton("🔙  Back", callback_data="back_main")])
     return InlineKeyboardMarkup(btns)
 
+def rejoin_folder_label(ud):
+    rej = ud.data.get("rej", {})
+    folders = rej.get("folders") or []
+    fid = rej.get("active_folder") or ""
+    if fid:
+        f = next((x for x in folders if x.get("id") == fid), None)
+        if f:
+            return f.get("name") or fid
+    return "All folders" if folders else "No folders"
+
+
+def folder_list_menu(ud):
+    rej = ud.data.get("rej", {})
+    folders = rej.get("folders") or []
+    active = rej.get("active_folder") or ""
+    rows = [[InlineKeyboardButton(
+        ("✅  " if not active else "📂  ") + "All folders (%d links)" % len(_rejoin_source_links(ud)),
+        callback_data="rej_folder_all")]]
+    pair = []
+    for f in folders[:60]:
+        mark = "✅  " if active == f.get("id") else "📂  "
+        pair.append(InlineKeyboardButton(
+            mark + (f.get("name") or f.get("id")) + " (%d)" % len(f.get("links", [])),
+            callback_data="rej_folder_open:" + str(f.get("id"))))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    rows.append([
+        InlineKeyboardButton("➕  New folder", callback_data="rej_folder_new"),
+        InlineKeyboardButton("⚡  Auto-split", callback_data="rej_folder_split"),
+    ])
+    rows.append([InlineKeyboardButton("🔙  Rejoin menu", callback_data="menu_rejoin")])
+    return InlineKeyboardMarkup(rows)
+
+
+def folder_detail_menu(ud, fid):
+    rej = ud.data.get("rej", {})
+    f = next((x for x in rej.get("folders") or [] if x.get("id") == fid), None)
+    if not f:
+        return folder_list_menu(ud)
+    active = rej.get("active_folder") == fid
+    rows = [[InlineKeyboardButton(
+        "✅  Active folder" if active else "🎯  Use this folder",
+        callback_data="rej_folder_act:" + fid)]]
+    rows.append([
+        InlineKeyboardButton("🔗  Add links", callback_data="rej_folder_add:" + fid),
+        InlineKeyboardButton("📤  Export", callback_data="rej_folder_export:" + fid),
+    ])
+    rows.append([
+        InlineKeyboardButton("🔄  Re-split", callback_data="rej_folder_split"),
+        InlineKeyboardButton("🗑️  Delete", callback_data="rej_folder_del:" + fid),
+    ])
+    rows.append([InlineKeyboardButton("🔙  Folders", callback_data="rej_folders")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _add_to_active_folder(ud, link):
+    fid = ud.data.get("rej", {}).get("active_folder") or ""
+    if not fid:
+        return
+    f = next((x for x in ud.data["rej"].get("folders", []) if x.get("id") == fid), None)
+    if f is not None and link not in f.setdefault("links", []):
+        f["links"].append(link)
+
+
 def rejoin_menu(ud):
     r = ud.data.get("rej", {})
     live = rejoin_live(ud.user_id, ud)
-    sts = "⏹️  STOP" if live else "▶️  START"
+    sts = "⏹️  STOP ENGINE" if live else "▶️  START ENGINE"
     safe = "🛡️  Safe: 5-10s" if r.get("safe_mode") else "🛡️  Safe: OFF"
     disc = "💬  Discussions: ON" if r.get("include_discussions", True) else "💬  Discussions: OFF"
     use_all = "👥  Multi-Acc: ON" if r.get("use_all_acc") else "👥  Multi-Acc: OFF"
     priority = "📊  Priority: ON" if r.get("priority") else "📊  Priority: OFF"
     auto_app = "✅  Auto-Approve: ON" if r.get("auto_approve") else "✅  Auto-Approve: OFF"
     bl_count = len(r.get("blacklist", []))
+    folders = r.get("folders") or []
+    if not live:
+        batch_lbl = "Whole folder (%d groups)" % len(_rejoin_source_links(ud))
+    else:
+        batch_lbl = "Batch %d/%d  •  cycle %d" % (
+            r.get("current_batch", 0), r.get("total_batches", 0), r.get("cycle_no", 0))
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(sts, callback_data="rejoin_toggle"),
-         InlineKeyboardButton("🔗  Links", callback_data="rejoin_send_links")],
-        [InlineKeyboardButton("📄  Export Links", callback_data="rejoin_export"),
-         InlineKeyboardButton("📊  Stats", callback_data="rej_stats")],
-        [InlineKeyboardButton("📂  Import File", callback_data="rejoin_import_file"),
-         InlineKeyboardButton("🚫  Blacklist (%d)" % bl_count, callback_data="rejoin_blacklist")],
-        [InlineKeyboardButton("🗑️  Clear", callback_data="rejoin_delete_links")],
+         InlineKeyboardButton("🔗  Add links", callback_data="rejoin_send_links")],
+        [InlineKeyboardButton("📂  " + rejoin_folder_label(ud) + "  (%d)" % len(folders),
+                              callback_data="rej_folders"),
+         InlineKeyboardButton("📦  " + batch_lbl, callback_data="rej_set_batch")],
+        [InlineKeyboardButton("📄  Export links", callback_data="rejoin_export"),
+         InlineKeyboardButton("📊  Live stats", callback_data="rej_stats")],
+        [InlineKeyboardButton("🚫  Blacklist (%d)" % bl_count, callback_data="rejoin_blacklist"),
+         InlineKeyboardButton("🧠  Engine info", callback_data="rej_engine_info")],
+        [InlineKeyboardButton("🗑️  Clear all links", callback_data="rejoin_delete_links")],
         [InlineKeyboardButton(safe, callback_data="rejoin_safe_toggle")],
         [InlineKeyboardButton(use_all, callback_data="rejoin_use_all_toggle")],
         [InlineKeyboardButton(auto_app, callback_data="rejoin_autoapp_toggle")],
         [InlineKeyboardButton(disc, callback_data="rejoin_disc_toggle")],
         [InlineKeyboardButton(priority, callback_data="rejoin_priority_toggle")],
         [InlineKeyboardButton("⏱️  Gap: %s" % format_gap(r.get("gap", 30)), callback_data="rejoin_set_gap"),
-         InlineKeyboardButton("🔄  Cycles: %s" % ("∞" if r.get("cycles", 0)==0 else r.get("cycles", 0)), callback_data="rejoin_set_cycles")],
+         InlineKeyboardButton("🔄  Cycles: %s" % ("∞" if r.get("cycles", 0) == 0 else r.get("cycles", 0)), callback_data="rejoin_set_cycles")],
         [InlineKeyboardButton("🔙  Back", callback_data="back_main")],
     ])
+
 
 def settings_menu():
     return InlineKeyboardMarkup([
@@ -1705,6 +1793,8 @@ async def show_dashboard(update, context):
             "🔄  <b>REJOIN</b>  —  %s\n"
             "     ✅ %d joined   ↩️ %d left   ⚠️ %d failed\n"
             "     📋 %d groups   🚫 %d blocked   🔄 %s cycles\n"
+            "     📂 %s  •  📦 %s  •  🔁 cycle %s\n"
+            "     👥 workers: %s\n"
             "     💓 %s%s\n\n"
             "👥  <b>SCRAPER</b>  —  %s%s\n"
             "     🔎 %s  •  source: %s\n"
@@ -1720,6 +1810,10 @@ async def show_dashboard(update, context):
                r.get("joined_count", 0), r.get("left_count", 0), r.get("failed_count", 0),
                len(r.get("approved", [])), len(r.get("blacklist", [])),
                ("∞" if r.get("cycles", 0) == 0 else r.get("cycles", 0)),
+               html.escape(rejoin_folder_label(ud)),
+               ("whole" if int(r.get("batch_size") or 0) == 0 else "%d/batch" % int(r["batch_size"])),
+               r.get("cycle_no", 0),
+               (", ".join("%s:%s" % (w.get("acc", "?"), w.get("state", "?")) for w in (r.get("workers") or {}).values()) or "—"),
                (r.get("last_heartbeat") or "—"),
                ("   ⚠️ <code>%s</code>" % html.escape(str(r.get("last_error"))[:100]) if r.get("last_error") else ""),
                ("🟢 RUNNING" if s_live else "🔴 STOPPED"),
@@ -1781,7 +1875,7 @@ async def show_help(update, context):
             "📌  <b>Tips</b>\n"
             "  •  Safe mode = human-like delays (5-10s)\n"
             "  •  Set realistic gaps to avoid bans\n"
-            "  •  Multi-Acc = every account covers every group (parallel, staggered)\n"
+            "  •  Multi-Acc = distributed: har account alag group, koi overlap nahi\n"
             "  •  Scraper add = round-robin accounts; gap sirf success ke baad\n"
             "  •  Scraper categories: All members, Only girls (keywords), Active members\n"
             "  •  Use proxy for better security\n"
@@ -1814,295 +1908,531 @@ async def delayed_heart_reaction(phone, user_id, link):
             await client.disconnect()
     except asyncio.CancelledError: pass
 
-async def rejoin_cycle_task(user_id, phone, bot, groups_override=None, slot=0, total=1):
-    ud = get_user_data(user_id); rej = ud.data["rej"]
-    acc = phone[-4:] if len(phone) >= 4 else phone
+# ═══════════════════════════════════════════════════════════════════
+# REJOIN ENGINE v2 — folder aware, distributed, self-healing
+# ═══════════════════════════════════════════════════════════════════
+
+async def safe_notify(bot, user_id, text):
+    """Notification must never kill a running cycle."""
+    try:
+        await notify_progress(bot, user_id, text)
+    except Exception as e:
+        logger.warning("notify failed for %s: %s", user_id, e)
+
+
+def _rejoin_source_links(ud, groups_override=None):
+    """Return the active group list: override > active folder > all folders > approved."""
+    rej = ud.data.get("rej", {})
+    if groups_override:
+        base = list(groups_override)
+    else:
+        folders = rej.get("folders") or []
+        fid = rej.get("active_folder") or ""
+        if fid:
+            folder = next((f for f in folders if f.get("id") == fid), None)
+            base = list(folder.get("links", [])) if folder else list(rej.get("approved", []))
+        elif folders:
+            base = list(rej.get("approved", []))
+            for f in folders:
+                base.extend(f.get("links", []))
+        else:
+            base = list(rej.get("approved", []))
+    blacklist = set(rej.get("blacklist", []))
+    seen = set()
+    out = []
+    for link in base:
+        if not link or link in seen or link in blacklist:
+            continue
+        seen.add(link)
+        out.append(link)
+    return out
+
+
+def _rejoin_batches(links, size):
+    size = int(size or 0)
+    if size <= 0 or size >= len(links):
+        return [list(links)] if links else []
+    return [list(links[i:i + size]) for i in range(0, len(links), size)]
+
+
+def _fmt_eta(seconds):
+    try:
+        seconds = int(seconds)
+    except Exception:
+        return "?"
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    return "%dh %dm" % (seconds // 3600, (seconds % 3600) // 60)
+
+
+def _folder_of(ud, link):
+    for f in ud.data.get("rej", {}).get("folders", []):
+        if link in f.get("links", []):
+            return f.get("name") or f.get("id")
+    return ""
+
+
+async def _throttled_notify(shared, bot, user_id, phone, text):
+    """Collapse per-group messages so a 500-group run cannot flood Telegram."""
+    rec = shared["notify"].setdefault(phone, {"last": 0.0, "pending": ""})
+    rec["pending"] = text
+    now = time.time()
+    if now - rec["last"] >= 6.0:
+        rec["last"] = now
+        payload = rec["pending"]
+        rec["pending"] = ""
+        await safe_notify(bot, user_id, payload)
+
+
+async def _rejoin_heartbeat(ud, shared, bot, user_id):
+    while not shared.get("stop"):
+        rej = ud.data.get("rej", {})
+        rej["last_heartbeat"] = datetime.now().strftime("%H:%M:%S")
+        rej["workers"] = {p: dict(w) for p, w in shared.get("workers", {}).items()}
+        for phone, rec in list(shared.get("notify", {}).items()):
+            if rec.get("pending"):
+                payload = rec["pending"]
+                rec["pending"] = ""
+                rec["last"] = time.time()
+                await safe_notify(bot, user_id, payload)
+        try:
+            ud.save()
+        except Exception:
+            pass
+        await asyncio.sleep(10)
+
+
+async def _join_one_link(client, link, ecache):
+    """Join a single group. Returns (chat, already, fail, dead_account)."""
+    chat = ecache.get(link)
+    already = False
+    fail = ""
+    for attempt in range(3):
+        try:
+            if "t.me/+" in link or "joinchat" in link:
+                h = link.split("/")[-1].replace("+", "")
+                try:
+                    up = await client(ImportChatInviteRequest(h))
+                    if getattr(up, "chats", None):
+                        chat = up.chats[0]
+                        ecache[link] = chat
+                except UserAlreadyParticipantError:
+                    already = True
+                    if chat is None:
+                        try:
+                            inv = await client(CheckChatInviteRequest(h))
+                            if isinstance(inv, ChatInviteAlready):
+                                chat = inv.chat
+                                ecache[link] = chat
+                        except Exception:
+                            pass
+                    if chat is None:
+                        try:
+                            chat = await client.get_entity(link)
+                            ecache[link] = chat
+                        except Exception:
+                            pass
+            else:
+                if chat is None:
+                    chat = await client.get_entity(link)
+                    ecache[link] = chat
+                try:
+                    await client(JoinChannelRequest(chat))
+                except UserAlreadyParticipantError:
+                    already = True
+            if chat is None:
+                return None, False, "Cannot resolve group", False
+            return chat, already, "", False
+        except FloodWaitError as e:
+            wait = int(e.seconds) + random.randint(1, 3)
+            logger.warning("FloodWait %ss on %s", wait, link)
+            # sleep in small chunks so heartbeat/stats stay alive
+            left = wait
+            while left > 0:
+                await asyncio.sleep(min(left, 15))
+                left -= 15
+        except PeerFloodError:
+            return None, False, "PeerFlood — account temporarily limited by Telegram", True
+        except (InviteHashExpiredError, InviteHashInvalidError, ValueError,
+                ChannelPrivateError, ChannelInvalidError):
+            return None, False, "Dead / private / invalid link", False
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, asyncio.TimeoutError) as e:
+            return None, False, "CONNECTION: %s" % str(e)[:80], True
+        except Exception as e:
+            fail = "%s: %s" % (type(e).__name__, str(e)[:60])
+            if "AuthKey" in type(e).__name__ or "Unauthorized" in type(e).__name__:
+                return None, False, fail, True
+            if attempt == 2:
+                return None, False, fail, False
+            await asyncio.sleep(2)
+    return None, False, fail or "join failed", False
+
+
+async def _rejoin_worker(user_id, phone, bot, links, shared, ecache):
+    """One account processes its own disjoint slice of the batch."""
+    ud = get_user_data(user_id)
+    rej = ud.data["rej"]
+    acc = "…%s" % (phone[-4:] if len(phone) >= 4 else phone)
     client = await get_client(phone, ud)
     if not client:
         reason = CLIENT_ERRORS.get(phone, "connection failed")
-        rej["running"] = False
-        rej["last_error"] = "Connect failed: " + reason
-        rej["last_stop_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        ud.save()
-        await notify_progress(bot, user_id,
-            "❌ <b>REJOIN STOPPED — ACCOUNT CONNECT FAILED</b>\n"
-            "👤 account: <code>…%s</code>\n"
-            "⚠️ reason: <code>%s</code>\n\n"
-            "<b>Fix karo:</b>\n"
-            "• Accounts → account delete karke dobara login karo\n"
-            "• Proxy ON hai to band karke try karo\n"
-            "• Dusre device/bot pe same account chal raha ho to band karo"
-            % (acc, html.escape(reason[:160])))
-        if user_id in active_tasks:
-            active_tasks[user_id].pop("rej_%s" % phone, None)
-            active_tasks[user_id].pop("rej", None)
-            remaining = [k for k in active_tasks.get(user_id, {}) if k.startswith("rej_")]
-            if not remaining:
-                if user_id in active_tasks:
-                    active_tasks[user_id].pop("rej", None)
-        return
-    rej["last_error"] = ""
-    rej["session_started"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    rej["last_heartbeat"] = datetime.now().strftime("%H:%M:%S")
-    ud.save()
-    ecache = {}
-    cancelled = False
+        shared["dead"].add(phone)
+        await safe_notify(bot, user_id,
+            "❌ <b>ACCOUNT CONNECT FAILED</b>\n"
+            "account <code>%s</code>\nreason: <code>%s</code>\n"
+            "baaki accounts se kaam continue hai." % (acc, html.escape(reason[:160])))
+        return list(links)
+    shared["workers"][phone] = {"acc": acc, "state": "idle", "group": "-",
+                                "joined": 0, "left": 0, "failed": 0}
+    remaining = []
+    idx = -1
     try:
-        cycle = 0
-        backoff = 5
-        while rej["running"]:
-            try:
-                base = list(rej["approved"])
-                if not base and groups_override:
-                    base = list(groups_override)
-                if not base:
-                    rej["running"] = False; ud.save(); break
-                if rej["cycles"] > 0 and cycle >= rej["cycles"]:
-                    break
-    
-                groups = list(base)
-                random.shuffle(groups)
-    
-                if rej.get("priority"):
-                    mc = rej.get("member_counts", {})
-                    missing = [g for g in groups if g not in mc]
-                    if missing and cycle == 0:
-                        for g in missing:
-                            try:
-                                e = await client.get_entity(g)
-                                mc[g] = getattr(e, "participants_count", 0) or 0
-                            except Exception:
-                                mc[g] = 0
-                        rej["member_counts"] = mc
-                        ud.save()
-                    groups.sort(key=lambda x: mc.get(x, 0), reverse=True)
-    
-                if groups:
-                    off = (slot + cycle * max(total, 1)) % len(groups)
-                    groups = groups[off:] + groups[:off]
-    
-                total_groups = len(groups)
-                c_join = c_left = c_fail = 0
-                drop = []
-    
-                for idx, link in enumerate(groups, 1):
-                    if not rej["running"]:
-                        break
-                    rej["last_heartbeat"] = datetime.now().strftime("%H:%M:%S")
+        for idx, link in enumerate(links):
+            if not rej.get("running") or shared.get("stop"):
+                remaining = links[idx:]
+                break
+            shared["workers"][phone]["state"] = "joining"
+            shared["workers"][phone]["group"] = link
+            rej["last_heartbeat"] = datetime.now().strftime("%H:%M:%S")
 
-                    gap = int(rej["gap"] or 30)
-                    if rej["safe_mode"]:
-                        gap = random.randint(5, 10)
-                    stay = gap
-                    chat = ecache.get(link)
-                    disc = None
-                    already = False
-                    joined = False
-                    title = link
-                    fail_reason = ""
-    
-                    for attempt in range(3):
-                        try:
-                            if "t.me/+" in link or "joinchat" in link:
-                                h = link.split("/")[-1].replace("+", "")
-                                try:
-                                    up = await client(ImportChatInviteRequest(h))
-                                    if getattr(up, "chats", None):
-                                        chat = up.chats[0]; ecache[link] = chat
-                                except UserAlreadyParticipantError:
-                                    already = True
-                                    if chat is None:
-                                        try:
-                                            inv = await client(CheckChatInviteRequest(h))
-                                            if isinstance(inv, ChatInviteAlready):
-                                                chat = inv.chat; ecache[link] = chat
-                                        except Exception:
-                                            pass
-                                    if chat is None:
-                                        try:
-                                            chat = await client.get_entity(link); ecache[link] = chat
-                                        except Exception:
-                                            pass
-                            else:
-                                if chat is None:
-                                    chat = await client.get_entity(link); ecache[link] = chat
-                                try:
-                                    await client(JoinChannelRequest(chat))
-                                except UserAlreadyParticipantError:
-                                    already = True
-                            if chat is None:
-                                fail_reason = "Cannot resolve group"
-                                break
-                            title = getattr(chat, "title", None) or link
-                            joined = True
-                            break
-                        except FloodWaitError as e:
-                            wait = int(e.seconds) + random.randint(1, 3)
-                            await notify_progress(bot, user_id,
-                                "⏳ <b>FLOOD</b>  •  acct …%s  •  %s\n"
-                                "waiting <b>%ds</b> then retry %d/3"
-                                % (acc, html.escape(str(title)[:40]), wait, attempt + 1))
-                            await asyncio.sleep(wait)
-                        except (InviteHashExpiredError, InviteHashInvalidError, ValueError,
-                                ChannelPrivateError, ChannelInvalidError) as e:
-                            fail_reason = "Dead / private / invalid link"
-                            drop.append(link)
-                            break
-                        except Exception as e:
-                            fail_reason = "%s: %s" % (type(e).__name__, str(e)[:60])
-                            break
-    
-                    if any(d == link for d in drop) and not joined:
-                        c_fail += 1
-                        await notify_progress(bot, user_id,
-                            "🚫 <b>BLACKLISTED</b>  •  acct …%s\n"
-                            "<code>%s</code>\nreason: %s"
-                            % (acc, html.escape(link[:60]), html.escape(fail_reason or "invalid")))
-                        continue
-    
-                    if not joined:
-                        c_fail += 1
-                        await notify_progress(bot, user_id,
-                            "❌ <b>JOIN FAILED</b>  •  acct …%s  %d/%d\n"
-                            "group: <b>%s</b>\nreason: %s"
-                            % (acc, idx, total_groups, html.escape(str(title)[:40]),
-                               html.escape(fail_reason or "unknown")))
-                        continue
-    
-                    if not already:
-                        rej["joined_count"] += 1; ud.save(); c_join += 1
-    
-                    if rej.get("include_discussions", True):
-                        try:
-                            full = await client(GetFullChannelRequest(chat.id))
-                            disc_id = getattr(full.full_chat, "linked_chat_id", None)
-                            if disc_id:
-                                try:
-                                    disc = await client.get_entity(disc_id)
-                                except Exception:
-                                    disc = await client.get_entity(InputPeerChannel(disc_id, 0))
-                                if disc:
-                                    try:
-                                        await client(JoinChannelRequest(disc))
-                                        rej["joined_count"] += 1; ud.save(); c_join += 1
-                                    except UserAlreadyParticipantError:
-                                        pass
-                                    await notify_progress(bot, user_id,
-                                        "💬 <b>DISCUSSION JOINED</b>  •  acct …%s\n%s"
-                                        % (acc, html.escape(str(getattr(disc, "title", "?") or "?"))))
-                                    await asyncio.sleep(min(rej.get("disc_gap", 2), 5))
-                        except Exception:
-                            pass
-    
-                    if (rej.get("include_discussions", True) and not disc
-                            and getattr(chat, "broadcast", False)):
-                        drop.append(link)
-                        await notify_progress(bot, user_id,
-                            "🚫 <b>NO DISCUSSION</b>  •  acct …%s\n%s — blacklisted"
-                            % (acc, html.escape(str(title)[:40])))
-                        try:
-                            await client(LeaveChannelRequest(chat))
-                        except Exception:
-                            pass
-                        c_fail += 1
-                        continue
-    
-                    await notify_progress(bot, user_id,
-                        "✅ <b>JOINED</b>  •  acct …%s  %d/%d\n"
-                        "group: <b>%s</b>\nmembers: %s  •  cycle %d%s"
-                        % (acc, idx, total_groups, html.escape(str(title)[:40]),
-                           getattr(chat, "participants_count", 0) or "?",
-                           cycle + 1, "  •  rejoin" if already else ""))
-    
-                    try:
-                        mc = getattr(chat, "participants_count", 999) or 999
-                        if mc < 100:
-                            stay = max(10, int(gap * 0.3))
-                    except Exception:
-                        pass
-    
-                    if not rej["running"]:
-                        break
-                    if rej["safe_mode"]:
-                        await human_wait()
-                    else:
-                        await asyncio.sleep(stay)
-    
-                    try:
-                        await client(LeaveChannelRequest(chat))
-                        rej["left_count"] += 1; ud.save(); c_left += 1
-                    except Exception:
-                        pass
-                    if disc:
-                        try:
-                            await client(LeaveChannelRequest(disc))
-                            rej["left_count"] += 1; ud.save()
-                        except Exception:
-                            pass
-                    await notify_progress(bot, user_id,
-                        "↩️ <b>LEFT</b>  •  acct …%s\n%s"
-                        % (acc, html.escape(str(title)[:40])))
-                    await asyncio.sleep(random.uniform(0.5, 2.0))
-    
-                for link in drop:
-                    if link in rej["approved"]:
-                        rej["approved"].remove(link)
-                    if link not in rej["blacklist"]:
-                        rej["blacklist"].append(link)
-                    if groups_override is not None and link in groups_override:
-                        groups_override.remove(link)
-                rej["failed_count"] = rej.get("failed_count", 0) + c_fail
-                rej["last_cycle_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                rej["last_heartbeat"] = datetime.now().strftime("%H:%M:%S")
-                rej["last_error"] = ""
-                ud.save()
-    
-                await notify_progress(bot, user_id,
-                    "🔁 <b>CYCLE %d DONE</b>  •  acct …%s\n"
-                    "joined %d  •  left %d  •  failed %d  •  groups %d\n"
-                    "running totals — joined %d / left %d / failed %d"
-                    % (cycle + 1, acc, c_join, c_left, c_fail, total_groups,
-                       rej["joined_count"], rej["left_count"],
-                       rej.get("failed_count", 0)))
-                cycle += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                reason = "%s: %s" % (type(e).__name__, str(e)[:140])
-                rej["last_error"] = reason
-                rej["last_heartbeat"] = datetime.now().strftime("%H:%M:%S")
-                ud.save()
-                await notify_progress(bot, user_id,
-                    "⚠️ <b>REJOIN UNSTABLE</b>  •  acct …%s\n"
-                    "reason: <code>%s</code>\nretrying in %ds..."
-                    % (acc, html.escape(reason[:140]), backoff))
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
+            chat, already, fail, dead_acc = await _join_one_link(client, link, ecache)
+            if dead_acc:
+                shared["dead"].add(phone)
+                shared["workers"][phone]["state"] = "dead"
+                await safe_notify(bot, user_id,
+                    "⛔ <b>ACCOUNT HALTED</b>  <code>%s</code>\n%s\n"
+                    "Iska remaining kaam baaki accounts me shift ho raha hai."
+                    % (acc, html.escape(fail[:160])))
+                remaining = links[idx:]
+                break
+            if chat is None:
+                rej["failed_count"] = rej.get("failed_count", 0) + 1
+                shared["workers"][phone]["failed"] += 1
+                if fail.startswith("Dead"):
+                    shared["drop"].add(link)
+                await _throttled_notify(shared, bot, user_id, phone,
+                    "❌ <b>JOIN FAILED</b>  <code>%s</code>\n"
+                    "group: <b>%s</b>\nreason: %s"
+                    % (acc, html.escape(str(link)[:50]), html.escape(fail or "unknown")))
                 continue
-            backoff = 5
+
+            title = getattr(chat, "title", None) or link
+            if not already:
+                rej["joined_count"] = rej.get("joined_count", 0) + 1
+                shared["workers"][phone]["joined"] += 1
+                ud.save()
+
+            disc = None
+            if rej.get("include_discussions", True):
+                try:
+                    full = await client(GetFullChannelRequest(chat.id))
+                    disc_id = getattr(full.full_chat, "linked_chat_id", None)
+                    if disc_id:
+                        try:
+                            disc = await client.get_entity(disc_id)
+                        except Exception:
+                            disc = await client.get_entity(InputPeerChannel(disc_id, 0))
+                        if disc:
+                            try:
+                                await client(JoinChannelRequest(disc))
+                                rej["joined_count"] = rej.get("joined_count", 0) + 1
+                                shared["workers"][phone]["joined"] += 1
+                                ud.save()
+                            except UserAlreadyParticipantError:
+                                pass
+                            await _throttled_notify(shared, bot, user_id, phone,
+                                "💬 <b>DISCUSSION JOINED</b>  <code>%s</code>\n%s"
+                                % (acc, html.escape(str(getattr(disc, "title", "?") or "?"))))
+                            await asyncio.sleep(min(rej.get("disc_gap", 2), 5))
+                except Exception:
+                    pass
+
+            if (rej.get("include_discussions", True) and not disc
+                    and getattr(chat, "broadcast", False)):
+                shared["drop"].add(link)
+                await _throttled_notify(shared, bot, user_id, phone,
+                    "🚫 <b>NO DISCUSSION</b>  <code>%s</code>\n%s — blacklisted"
+                    % (acc, html.escape(str(title)[:40])))
+                try:
+                    await client(LeaveChannelRequest(chat))
+                except Exception:
+                    pass
+                rej["failed_count"] = rej.get("failed_count", 0) + 1
+                shared["workers"][phone]["failed"] += 1
+                continue
+
+            await _throttled_notify(shared, bot, user_id, phone,
+                "✅ <b>JOINED</b>  <code>%s</code>\n"
+                "group: <b>%s</b>\nmembers: %s  •  cycle %s%s"
+                % (acc, html.escape(str(title)[:40]),
+                   getattr(chat, "participants_count", 0) or "?",
+                   rej.get("cycle_no", 1), "  •  rejoin" if already else ""))
+
+            gap = int(rej.get("gap") or 30)
+            if rej.get("safe_mode"):
+                gap = random.randint(5, 10)
+            stay = gap
+            try:
+                mc = getattr(chat, "participants_count", 999) or 999
+                if mc < 100:
+                    stay = max(10, int(gap * 0.3))
+            except Exception:
+                pass
+
+            shared["workers"][phone]["state"] = "staying"
+            if rej.get("safe_mode"):
+                await human_wait()
+            else:
+                await asyncio.sleep(stay)
+
+            if not rej.get("running") or shared.get("stop"):
+                remaining = links[idx + 1:]
+                break
+
+            shared["workers"][phone]["state"] = "leaving"
+            try:
+                await client(LeaveChannelRequest(chat))
+                rej["left_count"] = rej.get("left_count", 0) + 1
+                shared["workers"][phone]["left"] += 1
+                ud.save()
+            except Exception:
+                pass
+            if disc:
+                try:
+                    await client(LeaveChannelRequest(disc))
+                    rej["left_count"] = rej.get("left_count", 0) + 1
+                    shared["workers"][phone]["left"] += 1
+                    ud.save()
+                except Exception:
+                    pass
+            await _throttled_notify(shared, bot, user_id, phone,
+                "↩️ <b>LEFT</b>  <code>%s</code>\n%s"
+                % (acc, html.escape(str(title)[:40])))
+            await asyncio.sleep(random.uniform(0.5, 2.0))
+            shared["workers"][phone]["state"] = "idle"
     except asyncio.CancelledError:
-        cancelled = True
+        remaining = links[idx:] if idx >= 0 else list(links)
+        raise
+    except Exception as e:
+        reason = "%s: %s" % (type(e).__name__, str(e)[:140])
+        rej["last_error"] = reason
+        remaining = links[idx:] if idx >= 0 else list(links)
+        await safe_notify(bot, user_id,
+            "⚠️ <b>ACCOUNT WORKER ERROR</b>  <code>%s</code>\n"
+            "reason: <code>%s</code>\nremaining kaam redistribute ho raha hai."
+            % (acc, html.escape(reason[:140])))
     finally:
         try:
             await client.disconnect()
         except Exception:
             pass
-        rej["last_stop_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if groups_override is None:
-            if not cancelled:
-                rej["running"] = False
+        shared["workers"].pop(phone, None)
+    return remaining
+
+
+async def rejoin_engine(user_id, bot, phones, groups_override=None):
+    """Coordinator: distributes a batch across accounts, rotates assignment every pass."""
+    ud = get_user_data(user_id)
+    rej = ud.data["rej"]
+    phones = [p for p in phones if p in ud.data.get("acc", {})]
+    if not phones:
+        rej["running"] = False
+        ud.save()
+        return
+    links = _rejoin_source_links(ud, groups_override)
+    if not links:
+        rej["running"] = False
+        rej["last_error"] = "no active group links"
+        ud.save()
+        await safe_notify(bot, user_id,
+            "⚠️ <b>REJOIN NOT STARTED</b>\nKoi active link nahi mila. Folder/links check karo.")
+        return
+    batch_size = int(rej.get("batch_size") or 0)
+    batches = _rejoin_batches(links, batch_size)
+    for _b in batches:
+        random.shuffle(_b)
+    rej["total_batches"] = len(batches)
+    rej["current_batch"] = 0
+    rej["cycle_no"] = 0
+    ecache = {}
+    shared = {"stop": False, "dead": set(), "drop": set(), "workers": {}, "notify": {}}
+    hb = asyncio.create_task(_rejoin_heartbeat(ud, shared, bot, user_id))
+    worker_tasks = []
+    pass_no = 0
+    rotation = int(rej.get("rotation") or 0)
+    crashed = False
+    try:
+        while rej.get("running") and not shared["stop"]:
+            if int(rej.get("cycles") or 0) > 0 and pass_no >= int(rej["cycles"]):
+                await safe_notify(bot, user_id,
+                    "🏁 <b>REJOIN FINISHED</b>\nConfigured %d cycle(s) complete." % int(rej["cycles"]))
+                break
+            pass_no += 1
+            rej["cycle_no"] = pass_no
+            rej["cycle_started_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             ud.save()
-            if user_id in active_tasks:
-                active_tasks[user_id].pop('rej', None)
-        else:
-            ud.save()
-            task_key = "rej_%s" % phone
-            if user_id in active_tasks:
-                active_tasks[user_id].pop(task_key, None)
-            remaining = [k for k in active_tasks.get(user_id, {}) if k.startswith("rej_")]
-            if not remaining and not cancelled:
-                rej["running"] = False
+            for bi, batch in enumerate(batches):
+                if not rej.get("running") or shared["stop"]:
+                    break
+                rej["current_batch"] = bi + 1
                 ud.save()
+                pending = list(batch)
+                alive = [p for p in phones if p not in shared["dead"]]
+                await safe_notify(bot, user_id,
+                    "📦 <b>BATCH %d/%d STARTED</b>\n"
+                    "👥 accounts: %d  •  📋 groups: %d\n"
+                    "🎯 distributed — koi 2 account same group me nahi"
+                    % (bi + 1, len(batches), len(alive), len(pending)))
+                rounds = 0
+                while pending and alive and rej.get("running") and not shared["stop"]:
+                    rounds += 1
+                    if rounds > len(phones) + 1:
+                        break
+                    n = len(alive)
+                    alloc = [[] for _ in range(n)]
+                    for i, link in enumerate(pending):
+                        alloc[(i + rotation) % n].append(link)
+                    worker_tasks = []
+                    for i, ph in enumerate(alive):
+                        if not alloc[i]:
+                            continue
+                        worker_tasks.append(asyncio.create_task(
+                            _rejoin_worker(user_id, ph, bot, alloc[i], shared, ecache)))
+                    if not worker_tasks:
+                        break
+                    results = await asyncio.gather(*worker_tasks, return_exceptions=True)
+                    new_pending = []
+                    for ph, res in zip(alive, results):
+                        if isinstance(res, Exception):
+                            if isinstance(res, asyncio.CancelledError) and not rej.get("running"):
+                                new_pending = []
+                                break
+                            new_pending.extend([l for l in alloc[alive.index(ph)] if l not in shared["drop"]])
+                        elif res:
+                            new_pending.extend([l for l in res if l not in shared["drop"]])
+                    pending = list(dict.fromkeys(new_pending))
+                    alive = [p for p in alive if p not in shared["dead"]]
+                    if pending and alive:
+                        await safe_notify(bot, user_id,
+                            "♻️ <b>REBALANCE</b>\n%d groups baaki accounts me shift ho rahe hain."
+                            % len(pending))
+                # apply blacklist drops to every list
+                for link in list(shared["drop"]):
+                    if link in rej.get("approved", []):
+                        rej["approved"].remove(link)
+                    for f in rej.get("folders", []):
+                        if link in f.get("links", []):
+                            f["links"].remove(link)
+                    if link not in rej.get("blacklist", []):
+                        rej["blacklist"].append(link)
+                shared["drop"].clear()
+                rej["last_cycle_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                rej["last_heartbeat"] = datetime.now().strftime("%H:%M:%S")
+                rej["last_error"] = ""
+                ud.save()
+                await safe_notify(bot, user_id,
+                    "✅ <b>BATCH %d/%d DONE</b>\n"
+                    "joined %d  •  left %d  •  failed %d\n"
+                    "totals — joined %d / left %d / failed %d"
+                    % (bi + 1, len(batches), rej.get("joined_count", 0),
+                       rej.get("left_count", 0), rej.get("failed_count", 0),
+                       rej.get("joined_count", 0), rej.get("left_count", 0),
+                       rej.get("failed_count", 0)))
+            rotation = (rotation + 1) % max(len(phones), 1)
+            rej["rotation"] = rotation
+            ud.save()
+            if batches:
+                await safe_notify(bot, user_id,
+                    "🔁 <b>PASS %d COMPLETE</b>\n"
+                    "Ab assignment rotate hoga — har account dheere-dheere har group cover karega.\n"
+                    "totals — joined %d / left %d / failed %d"
+                    % (pass_no, rej.get("joined_count", 0),
+                       rej.get("left_count", 0), rej.get("failed_count", 0)))
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        crashed = True
+        reason = "%s: %s" % (type(e).__name__, str(e)[:160])
+        rej["last_error"] = reason
+        logger.exception("rejoin engine crashed: %s", e)
+        await safe_notify(bot, user_id,
+            "⚠️ <b>REJOIN ENGINE ERROR</b>\n<code>%s</code>\nAuto-restart 5s me..."
+            % html.escape(reason[:160]))
+    finally:
+        shared["stop"] = True
+        try:
+            hb.cancel()
+        except Exception:
+            pass
+        for t in worker_tasks:
+            if not t.done():
+                t.cancel()
+        if worker_tasks:
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
+        try:
+            await hb
+        except (asyncio.CancelledError, Exception):
+            pass
+        rej["last_stop_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rej["workers"] = {}
+        rej["running"] = True if crashed else False
+        ud.save()
+        if user_id in active_tasks:
+            active_tasks[user_id].pop("rej", None)
+        if crashed:
+            asyncio.create_task(_rejoin_delayed_restart(user_id, bot))
+
+
+async def rejoin_cycle_task(user_id, phone, bot, groups_override=None, slot=0, total=1):
+    """Backward-compatible entry point (single account)."""
+    await rejoin_engine(user_id, bot, [phone], groups_override=groups_override)
+
+
+def rejoin_running(user_id):
+    return task_alive(user_id, "rej")
+
+
+async def _rejoin_delayed_restart(user_id, bot):
+    await asyncio.sleep(10)
+    ud = get_user_data(user_id)
+    if ud.data.get("rej", {}).get("running") and not task_alive(user_id, "rej"):
+        ok, msg = await start_rejoin(user_id, bot)
+        if not ok:
+            logger.warning("delayed rejoin restart failed for %s: %s", user_id, msg)
+
+
+async def start_rejoin(user_id, bot, phones=None, groups_override=None):
+    """Single entry point for UI + auto-resume. Returns (ok, message)."""
+    ud = get_user_data(user_id)
+    rej = ud.data["rej"]
+    if rejoin_running(user_id) or any_task_alive(user_id, "rej_"):
+        return False, "Rejoin already running"
+    accs = [p for p in ud.data.get("acc", {}) if ud.data["acc"][p].get("active", True)]
+    if phones is not None:
+        accs = [p for p in phones if p in accs] or accs
+    if not accs:
+        rej["running"] = False
+        ud.save()
+        return False, "No active accounts"
+    links = _rejoin_source_links(ud, groups_override)
+    if not links:
+        rej["running"] = False
+        ud.save()
+        return False, "No active group links"
+    use_all = bool(rej.get("use_all_acc")) and len(accs) > 1
+    phones = accs if use_all else accs[:1]
+    rej["running"] = True
+    rej["last_error"] = ""
+    ud.save()
+    active_tasks.setdefault(user_id, {})["rej"] = asyncio.create_task(
+        rejoin_engine(user_id, bot, phones, groups_override=groups_override))
+    return True, "%d account(s) × %d group(s)%s" % (
+        len(phones), len(links), " • batched" if int(rej.get("batch_size") or 0) > 0 else "")
+
 
 # ═══════════════════════════════════════════════════════════════════
 # BACKGROUND TASK - SCRAPER
@@ -3876,6 +4206,8 @@ async def button_handler(update, context):
     user_id = uid
     ud = get_user_data(user_id)
     data = query.data
+    # Any button press cancels a pending text-input state unless the handler sets a new one
+    context.user_data['_state'] = None
 
     try:
         # Navigation
@@ -3884,10 +4216,16 @@ async def button_handler(update, context):
                 parse_mode=ParseMode.HTML, reply_markup=main_menu())
             log_activity(user_id, "Navigated to main menu")
         elif data == "resume_all":
-            await query.edit_message_text(
-                "✅  Tasks left marked as running.\nOpen each module in the menu to resume.",
-                parse_mode=ParseMode.HTML, reply_markup=main_menu())
-            log_activity(user_id, "Resumed all tasks after restart")
+            ok, msg = await start_rejoin(user_id, context.bot)
+            if ok:
+                await query.edit_message_text(
+                    "✅  <b>REJOIN RESUMED</b>\n" + html.escape(msg),
+                    parse_mode=ParseMode.HTML, reply_markup=main_menu())
+            else:
+                await query.edit_message_text(
+                    "⚠️  Rejoin resume nahi hua: <code>%s</code>" % html.escape(msg),
+                    parse_mode=ParseMode.HTML, reply_markup=main_menu())
+            log_activity(user_id, "Resume-all pressed")
         elif data == "resume_stop":
             for key in ("rej","scraper","scrap_girls","banning"):
                 if key in ud.data and isinstance(ud.data[key], dict):
@@ -3961,9 +4299,8 @@ async def button_handler(update, context):
                 "   • &gt;60% → max delay (×2.5)\n"
                 "   Stale cache files auto-cleared on startup.\n\n"
                 "7. <b>Resume on Restart</b>\n"
-                "   If bot restarts, checks saved <code>user_data/*.json</code>\n"
-                "   for tasks marked <code>running: true</code>\n"
-                "   and asks you to resume or stop them.",
+                "   Bot restart / Render spin-down ke baad task\n"
+                "   automatically resume hota hai (watchdog).",
                 parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙  Back", callback_data="scraper_hub")]]))
         elif data == "scraper_hub":
             await query.edit_message_text(
@@ -4493,8 +4830,7 @@ async def button_handler(update, context):
             log_activity(user_id, "Opened rejoin menu")
         elif data == "rejoin_toggle":
             rej = ud.data["rej"]
-            live = rejoin_live(user_id, ud)
-            if live:
+            if rejoin_live(user_id, ud) or task_alive(user_id, "rej"):
                 rej["running"] = False
                 ud.save()
                 for key in list(active_tasks.get(user_id, {})):
@@ -4506,67 +4842,166 @@ async def button_handler(update, context):
                     "📊 joined %d  •  left %d  •  failed %d"
                     % (user_id, rej.get("joined_count", 0), rej.get("left_count", 0),
                        rej.get("failed_count", 0)))
-                await query.edit_message_text("⏹️  <b>REJOIN STOPPED</b>\n━━━━━━━━━━━━━━━━━━\nAll tasks cancelled.",
+                await query.edit_message_text(
+                    "⏹️  <b>REJOIN ENGINE STOPPED</b>\n"
+                    "━━━━━━━━━━━━━━━━━━\nAll workers cancelled safely.",
                     parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
             else:
-                rej["running"] = False
-                rej["last_error"] = ""
-                accs = [p for p in ud.data["acc"] if ud.data["acc"][p].get("active", True)]
-                if not accs:
-                    await query.edit_message_text("❌  <b>No Active Accounts</b>\n━━━━━━━━━━━━━━━━━━\nAdd & activate an account first.",
-                        parse_mode=ParseMode.HTML)
-                elif not rej["approved"]:
-                    await query.edit_message_text("❌  <b>No Group Links</b>\n━━━━━━━━━━━━━━━━━━\nAdd group links and approve them first.",
-                        parse_mode=ParseMode.HTML)
-                else:
-                    rej["running"] = True
-                    ud.save()
-                    for key in list(active_tasks.get(user_id, {})):
-                        if key.startswith("rej"):
-                            active_tasks[user_id].pop(key).cancel()
-                    if rej.get("use_all_acc") and len(accs) > 1:
-                        groups = list(rej["approved"])
-                        for i, acc in enumerate(accs):
-                            tid = f"rej_{acc}"
-                            active_tasks.setdefault(user_id, {})
-                            active_tasks[user_id][tid] = asyncio.create_task(
-                                rejoin_cycle_task(user_id, acc, context.bot,
-                                                  groups_override=list(groups),
-                                                  slot=i, total=len(accs)))
-                        log_activity(user_id, f"Rejoin STARTED - {len(accs)} accounts, {len(groups)} groups, full coverage")
-                        await notify_owner(context.bot,
-                            "▶️ <b>REJOIN STARTED</b>\n👤 user: <code>%s</code>\n"
-                            "👥 accounts: %d (parallel)\n📋 groups: %d (full coverage each)\n"
-                            "🎲 shuffle: every cycle\n⏱️ gap: %s  •  cycles: %s"
-                            % (user_id, len(accs), len(groups), format_gap(rej["gap"]),
-                               "∞" if rej["cycles"] == 0 else rej["cycles"]))
-                        await query.edit_message_text(
-                            "✅  <b>REJOIN STARTED</b>\n"
-                            "━━━━━━━━━━━━━━━━━━\n\n"
-                            f"👥  Accounts: {len(accs)}  (parallel, staggered)\n"
-                            f"📋  Groups/account: all {len(groups)}  (full coverage)\n"
-                            f"🎲  Order: shuffled every cycle\n"
-                            f"⏱️  Gap: {format_gap(rej['gap'])}",
-                            parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
-                    else:
-                        active_tasks.setdefault(user_id, {})
-                        active_tasks[user_id]["rej"] = asyncio.create_task(
-                            rejoin_cycle_task(user_id, accs[0], context.bot))
-                        log_activity(user_id, f"Rejoin STARTED - Account: {accs[0][:7]}")
-                        await notify_owner(context.bot,
-                            "▶️ <b>REJOIN STARTED</b>\n👤 user: <code>%s</code>\n"
-                            "👤 account: <code>…%s</code>\n📋 groups: %d\n"
-                            "🎲 shuffle: every cycle\n⏱️ gap: %s  •  cycles: %s"
-                            % (user_id, accs[0][-4:], len(rej["approved"]),
-                               format_gap(rej["gap"]),
-                               "∞" if rej["cycles"] == 0 else rej["cycles"]))
-                        await query.edit_message_text(
-                            "✅  <b>REJOIN STARTED</b>\n"
-                            "━━━━━━━━━━━━━━━━━━\n\n"
-                            f"👤  Account: {accs[0][:7]}...\n"
-                            f"📋  Groups: {len(rej['approved'])}\n"
-                            f"⏱️  Gap: {format_gap(rej['gap'])}",
-                            parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+                ok, msg = await start_rejoin(user_id, context.bot)
+                if not ok:
+                    await query.edit_message_text(
+                        "❌  <b>REJOIN NOT STARTED</b>\n"
+                        "━━━━━━━━━━━━━━━━━━\n"
+                        "reason: <code>%s</code>\n\n"
+                        "• Active account add karo\n• Folder/links add karo" % html.escape(msg),
+                        parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+                    return
+                log_activity(user_id, "Rejoin STARTED — " + msg)
+                await notify_owner(context.bot,
+                    "▶️ <b>REJOIN STARTED</b>\n👤 user: <code>%s</code>\n"
+                    "⚙️ %s\n⏱️ gap: %s  •  cycles: %s"
+                    % (user_id, html.escape(msg), format_gap(rej.get("gap", 30)),
+                       "∞" if rej.get("cycles", 0) == 0 else rej.get("cycles", 0)))
+                await query.edit_message_text(
+                    "✅  <b>REJOIN ENGINE STARTED</b>\n"
+                    "━━━━━━━━━━━━━━━━━━\n\n"
+                    "👥  Accounts: %s\n"
+                    "📋  %s\n"
+                    "📂  Folder: <b>%s</b>\n"
+                    "📦  Batch size: %s\n"
+                    "🎯  Distributed — koi 2 account same group me nahi\n"
+                    "🔄  Har pass ke baad assignment rotate hota hai\n"
+                    "⏱️  Gap: %s"
+                    % (msg.split(" × ")[0], msg.split(" × ", 1)[-1],
+                       html.escape(rejoin_folder_label(ud)),
+                       ("whole folder" if int(rej.get("batch_size") or 0) == 0
+                        else "%d groups" % int(rej["batch_size"])),
+                       format_gap(rej.get("gap", 30))),
+                    parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+        elif data == "rej_folders":
+            folders = ud.data["rej"].get("folders") or []
+            active = rejoin_folder_label(ud)
+            await query.edit_message_text(
+                "📂  <b>GROUP FOLDERS</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Active: <b>%s</b>\n"
+                "Folders: <b>%d</b>  •  Total links: <b>%d</b>\n\n"
+                "Folder = groups ka batch. Har folder pe alag cycle chal sakta hai.\n"
+                "Auto-split se saare approved links ko equal folders me tod do."
+                % (html.escape(active), len(folders), len(_rejoin_source_links(ud))),
+                parse_mode=ParseMode.HTML, reply_markup=folder_list_menu(ud))
+        elif data == "rej_folder_all":
+            ud.data["rej"]["active_folder"] = ""
+            ud.save()
+            await query.edit_message_text(
+                "✅  <b>ALL FOLDERS ACTIVE</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Ab engine har folder ke links cover karega.",
+                parse_mode=ParseMode.HTML, reply_markup=folder_list_menu(ud))
+        elif data.startswith("rej_folder_open:"):
+            fid = data.split(":", 1)[1]
+            f = next((x for x in ud.data["rej"].get("folders") or [] if x.get("id") == fid), None)
+            if not f:
+                await query.edit_message_text("❌ Folder not found.", reply_markup=folder_list_menu(ud))
+                return
+            preview = "\n".join("• <code>%s</code>" % html.escape(l[:60]) for l in f.get("links", [])[:8])
+            more = "" if len(f.get("links", [])) <= 8 else "\n… +%d more" % (len(f["links"]) - 8)
+            await query.edit_message_text(
+                "📂  <b>%s</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "🔗 links: <b>%d</b>\n"
+                "🎯 status: <b>%s</b>\n\n%s%s"
+                % (html.escape(f.get("name") or fid), len(f.get("links", [])),
+                   "ACTIVE" if ud.data["rej"].get("active_folder") == fid else "inactive",
+                   preview, more),
+                parse_mode=ParseMode.HTML, reply_markup=folder_detail_menu(ud, fid))
+        elif data.startswith("rej_folder_act:"):
+            fid = data.split(":", 1)[1]
+            ud.data["rej"]["active_folder"] = fid
+            ud.save()
+            f = next((x for x in ud.data["rej"].get("folders") or [] if x.get("id") == fid), {})
+            await query.edit_message_text(
+                "✅  <b>FOLDER ACTIVE</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "📂 <b>%s</b>  •  %d links\n\n"
+                "Ab START ENGINE karoge to sirf isi folder pe cycle chalega."
+                % (html.escape(f.get("name") or fid), len(f.get("links", []))),
+                parse_mode=ParseMode.HTML, reply_markup=folder_detail_menu(ud, fid))
+        elif data.startswith("rej_folder_del:"):
+            fid = data.split(":", 1)[1]
+            rej = ud.data["rej"]
+            rej["folders"] = [x for x in rej.get("folders", []) if x.get("id") != fid]
+            if rej.get("active_folder") == fid:
+                rej["active_folder"] = ""
+            ud.save()
+            await query.edit_message_text(
+                "🗑️  Folder deleted. Links approved list me safe hain.",
+                parse_mode=ParseMode.HTML, reply_markup=folder_list_menu(ud))
+        elif data.startswith("rej_folder_export:"):
+            fid = data.split(":", 1)[1]
+            f = next((x for x in ud.data["rej"].get("folders") or [] if x.get("id") == fid), None)
+            if not f or not f.get("links"):
+                await query.answer("Folder empty", show_alert=True)
+                return
+            payload = "\n".join(f["links"]).encode()
+            await context.bot.send_document(
+                chat_id=user_id, document=io.BytesIO(payload),
+                filename="%s_links.txt" % re.sub(r"[^A-Za-z0-9_-]+", "_", f.get("name") or fid))
+        elif data == "rej_folder_new":
+            context.user_data["_state"] = FOLDER_NAME
+            await query.edit_message_text(
+                "➕  <b>NEW FOLDER</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Folder ka naam bhejo.\n\nExample: <code>Money Groups</code>",
+                parse_mode=ParseMode.HTML)
+        elif data == "rej_folder_split":
+            context.user_data["_state"] = FOLDER_SPLIT
+            await query.edit_message_text(
+                "⚡  <b>AUTO-SPLIT GROUPS</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Har folder me kitne groups chahiye?\n\n"
+                "Example: <code>10</code> → 500 groups = 50 folders\n"
+                "Existing folders replace ho jayenge (links safe rahenge).",
+                parse_mode=ParseMode.HTML)
+        elif data == "rej_set_batch":
+            context.user_data["_state"] = FOLDER_BATCH
+            await query.edit_message_text(
+                "📦  <b>BATCH SIZE</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Ek batch me kitne groups process ho?\n\n"
+                "<code>0</code> = pura folder ek saath (default)\n"
+                "<code>10</code> = 10-10 groups ke batch\n\n"
+                "Batch se progress saaf dikhti hai aur failure ka asar kam hota hai.",
+                parse_mode=ParseMode.HTML)
+        elif data.startswith("rej_folder_add:"):
+            context.user_data["target_folder"] = data.split(":", 1)[1]
+            context.user_data["_state"] = SEND_LINKS
+            await query.edit_message_text(
+                "🔗  <b>ADD LINKS TO FOLDER</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Telegram links bhejo (one per line):\n\n"
+                "<code>t.me/groupname</code>\n<code>https://t.me/+xyz</code>",
+                parse_mode=ParseMode.HTML)
+        elif data == "rej_engine_info":
+            rej = ud.data["rej"]
+            await query.edit_message_text(
+                "🧠  <b>REJOIN ENGINE v2</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "<b>Distributed cycle</b>\n"
+                "Account 1 → group 1, account 2 → group 2 …\n"
+                "Koi 2 account same group me nahi.\n"
+                "Har pass ke baad assignment rotate hota hai,\n"
+                "isliye har account dheere-dheere har group cover karta hai.\n\n"
+                "<b>Auto-heal</b>\n"
+                "• Account fail → uska kaam baaki accounts me shift\n"
+                "• Bot restart → task khud resume\n"
+                "• FloodWait → heartbeat chalta rehta hai\n\n"
+                "Current: folder <b>%s</b> • batch <b>%s</b> • cycle <b>%s</b>"
+                % (html.escape(rejoin_folder_label(ud)),
+                   int(rej.get("batch_size") or 0) or "whole",
+                   rej.get("cycle_no", 0)),
+                parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+
         elif data == "rejoin_send_links":
             await query.edit_message_text("🔗  <b>ADD LINKS</b>\n━━━━━━━━━━━━━━━━━━\nSend Telegram links (one per line):\n\n<code>t.me/groupname</code>\n<code>https://t.me/+xyz</code>",
                 parse_mode=ParseMode.HTML)
@@ -4576,6 +5011,8 @@ async def button_handler(update, context):
             ud.data["rej"]["approved"] = []
             ud.data["rej"]["denied"] = []
             ud.data["rej"]["blacklist"] = []
+            ud.data["rej"]["folders"] = []
+            ud.data["rej"]["active_folder"] = ""
             ud.save()
             log_activity(user_id, "Cleared all rejoin links")
             await query.edit_message_text("🗑️  <b>All Links Cleared</b>\n━━━━━━━━━━━━━━━━━━",
@@ -4895,6 +5332,7 @@ async def button_handler(update, context):
                 link = queue[idx]
                 if link not in ud.data["rej"]["approved"]:
                     ud.data["rej"]["approved"].append(link)
+                _add_to_active_folder(ud, link)
                 ud.save()
                 idx += 1
                 context.user_data["approval_index"] = idx
@@ -4918,6 +5356,7 @@ async def button_handler(update, context):
             for link in remaining:
                 if link not in ud.data["rej"]["approved"] and link not in ud.data["rej"]["denied"]:
                     ud.data["rej"]["approved"].append(link)
+                    _add_to_active_folder(ud, link)
             ud.save()
             context.user_data["approval_queue"] = []
             await query.edit_message_text("⏭️  <b>Skipped!</b>\n━━━━━━━━━━━━━━━━━━\nRemaining links auto-approved.",
@@ -5275,12 +5714,43 @@ async def message_handler(update, context):
                 parse_mode=ParseMode.HTML)
             return SEND_LINKS
 
+        target_folder = context.user_data.pop("target_folder", None)
+        if target_folder:
+            rej = ud.data["rej"]
+            folder = next((x for x in rej.get("folders", []) if x.get("id") == target_folder), None)
+            if not folder:
+                await update.message.reply_text("❌  Folder not found. Dobara try karo.",
+                    parse_mode=ParseMode.HTML, reply_markup=folder_list_menu(ud))
+                context.user_data['_state'] = None
+                return None
+            added = 0
+            for link in links:
+                if link not in folder.setdefault("links", []):
+                    folder["links"].append(link)
+                    added += 1
+                if link not in rej["approved"]:
+                    rej["approved"].append(link)
+                if link in rej.get("blacklist", []):
+                    rej["blacklist"].remove(link)
+            ud.save()
+            context.user_data['_state'] = None
+            log_activity(user.id, f"Added {added} links to folder {folder.get('name')}")
+            await update.message.reply_text(
+                "✅  <b>LINKS ADDED</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "📂 folder: <b>%s</b>\n"
+                "➕ new: <b>%d</b>  •  total: <b>%d</b>"
+                % (html.escape(folder.get("name") or target_folder), added, len(folder["links"])),
+                parse_mode=ParseMode.HTML, reply_markup=folder_detail_menu(ud, target_folder))
+            return None
+
         if ud.data["rej"].get("auto_approve"):
             added = 0
             for link in links:
                 if link not in ud.data["rej"]["approved"]:
                     ud.data["rej"]["approved"].append(link)
                     added += 1
+                _add_to_active_folder(ud, link)
             ud.save()
             context.user_data['_state'] = None
             await update.message.reply_text(
@@ -5296,6 +5766,84 @@ async def message_handler(update, context):
             f"🔍  Checking {len(links)} links for dead/invalid...",
             parse_mode=ParseMode.HTML)
         await auto_show_next_link(update.effective_user.id, context, update, ud)
+
+    # Folder name
+    elif state == FOLDER_NAME:
+        name = msg.strip()[:40]
+        if not name:
+            await update.message.reply_text("❌  Naam khali hai. Dobara bhejo.")
+            return FOLDER_NAME
+        rej = ud.data["rej"]
+        fid = "f%d" % int(time.time() * 1000)
+        rej.setdefault("folders", []).append(
+            {"id": fid, "name": name, "links": [], "created": datetime.now().isoformat()})
+        ud.save()
+        context.user_data['_state'] = None
+        log_activity(user.id, f"Folder created: {name}")
+        await update.message.reply_text(
+            "✅  <b>FOLDER CREATED</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "📂 <b>%s</b>\n\nAb isme links add karo." % html.escape(name),
+            parse_mode=ParseMode.HTML, reply_markup=folder_detail_menu(ud, fid))
+
+    # Auto-split approved links into folders
+    elif state == FOLDER_SPLIT:
+        try:
+            size = int(msg.strip())
+        except Exception:
+            size = 0
+        if size < 2 or size > 1000:
+            await update.message.reply_text("❌  Size 2 se 1000 ke beech do. Example: <code>10</code>",
+                parse_mode=ParseMode.HTML)
+            return FOLDER_SPLIT
+        rej = ud.data["rej"]
+        links = list(dict.fromkeys(rej.get("approved", [])))
+        if not links:
+            await update.message.reply_text("❌  Approved links khali hain. Pehle links add karo.",
+                parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+            context.user_data['_state'] = None
+            return None
+        folders = []
+        stamp = int(time.time())
+        for i in range(0, len(links), size):
+            folders.append({
+                "id": "f%d_%d" % (stamp, i // size + 1),
+                "name": "Folder %d" % (i // size + 1),
+                "links": links[i:i + size],
+                "created": datetime.now().isoformat(),
+            })
+        rej["folders"] = folders
+        rej["active_folder"] = ""
+        rej["batch_size"] = 0
+        ud.save()
+        context.user_data['_state'] = None
+        log_activity(user.id, f"Auto-split {len(links)} links into {len(folders)} folders")
+        await update.message.reply_text(
+            "✅  <b>AUTO-SPLIT DONE</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "🔗 links: <b>%d</b>\n"
+            "📂 folders: <b>%d</b>  (%d per folder)"
+            % (len(links), len(folders), size),
+            parse_mode=ParseMode.HTML, reply_markup=folder_list_menu(ud))
+
+    # Batch size
+    elif state == FOLDER_BATCH:
+        try:
+            bsize = int(msg.strip())
+        except Exception:
+            bsize = -1
+        if bsize < 0:
+            await update.message.reply_text("❌  <code>0</code> ya positive number do.",
+                parse_mode=ParseMode.HTML)
+            return FOLDER_BATCH
+        ud.data["rej"]["batch_size"] = bsize
+        ud.save()
+        context.user_data['_state'] = None
+        await update.message.reply_text(
+            "✅  <b>BATCH SIZE SET</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "📦 %s" % ("whole folder (no split)" if bsize == 0 else "%d groups per batch" % bsize),
+            parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
 
     # Gap and cycles for rejoin
     elif state == CUSTOM_GAP:
@@ -6156,6 +6704,7 @@ def auto_clear_cache():
         logger.info(f"Auto-cleared {cleared} stale cache files")
 
 async def check_resume_tasks(app: Application):
+    """Auto-resume after every restart. Never leave running=True with a dead task."""
     await asyncio.sleep(3)
     records = {}
     for key in STORAGE.list_keys("user:"):
@@ -6172,11 +6721,12 @@ async def check_resume_tasks(app: Application):
     if not records and DATA_DIR.exists():
         local_only = True
         for f in sorted(DATA_DIR.glob("*_data.json"), key=lambda x: x.stat().st_mtime, reverse=True):
-            if not f.stem.isdigit():
+            uid_part = f.name.split("_", 1)[0]
+            if not uid_part.isdigit():
                 continue
             try:
                 with open(f) as fh:
-                    records[int(f.stem)] = json.load(fh)
+                    records[int(uid_part)] = json.load(fh)
             except Exception:
                 continue
     for uid, d in records.items():
@@ -6186,34 +6736,67 @@ async def check_resume_tasks(app: Application):
             except Exception as e:
                 logger.warning("migrate local user %s to storage: %s", uid, e)
         try:
-            tasks_to_resume = []
-            if d.get("rej", {}).get("running"):
-                tasks_to_resume.append("🔄 Rejoin Cycle")
-            if d.get("scraper", {}).get("running"):
-                tasks_to_resume.append("👥 Member Scraper")
-            if d.get("scrap_girls", {}).get("running"):
-                tasks_to_resume.append("👧 Girls Scraper")
-            if d.get("banning", {}).get("running"):
-                tasks_to_resume.append("🚫 Ban Review")
-            for key in d:
-                if key.startswith("rej_") and isinstance(d[key], dict) and d[key].get("running"):
-                    tasks_to_resume.append(f"🔄 Rejoin ({key.split('_',1)[1]})")
-            if tasks_to_resume:
-                kb = [[InlineKeyboardButton("✅  Yes, Resume All", callback_data="resume_all")],
-                      [InlineKeyboardButton("❌  No, Stop All", callback_data="resume_stop")]]
+            ud = get_user_data(uid)
+            rej = ud.data.get("rej", {})
+            notices = []
+            was_running = (d.get("rej", {}).get("running")
+                           or any(isinstance(v, dict) and v.get("running")
+                                  for k, v in d.items() if k.startswith("rej_")))
+            if was_running:
+                ok, msg = await start_rejoin(uid, app.bot)
+                if ok:
+                    notices.append("🔄 Rejoin: <b>auto-resumed</b> — " + html.escape(msg))
+                else:
+                    rej["running"] = False
+                    ud.save()
+                    notices.append("🔄 Rejoin: <b>not resumed</b> — " + html.escape(msg))
+            # Modules that cannot safely auto-resume: clear the dead flag
+            for mod, label in (("scraper", "👥 Member Scraper"),
+                               ("scrap_girls", "👧 Girls Scraper"),
+                               ("banning", "🚫 Ban Review")):
+                if ud.data.get(mod, {}).get("running") and not any_task_alive(
+                        uid, {"scraper": "scraper"}.get(mod, mod)):
+                    ud.data[mod]["running"] = False
+                    notices.append("%s: stopped (restart manually)" % label)
+            # legacy per-account rejoin flags
+            for k in list(ud.data.keys()):
+                if k.startswith("rej_") and isinstance(ud.data[k], dict):
+                    ud.data[k]["running"] = False
+            if notices:
+                ud.save()
                 await app.bot.send_message(
                     chat_id=uid,
-                    text=(
-                        "🤖  <b>Bot Restarted!</b>\n"
-                        "━━━━━━━━━━━━━━━━━━\n"
-                        "Detected these tasks were running before restart:\n\n"
-                        + "\n".join(f"• {t}" for t in tasks_to_resume) +
-                        "\n\nResume them?"
-                    ),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup(kb))
+                    text=("🤖  <b>BOT RESTARTED — AUTO RECOVERY</b>\n"
+                          "━━━━━━━━━━━━━━━━━━\n" + "\n".join("• " + n for n in notices) +
+                          "\n\nEngine self-healing ON hai."),
+                    parse_mode=ParseMode.HTML)
         except Exception as e:
             logger.error(f"Resume check for {uid}: {e}")
+
+
+async def rejoin_watchdog(app: Application):
+    """If running=True but no live task, restart automatically (post-crash / spin-down)."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            for uid in list(USER_DATA_CACHE.keys()):
+                ud = USER_DATA_CACHE.get(uid)
+                if not ud:
+                    continue
+                rej = ud.data.get("rej", {})
+                if rej.get("running") and not task_alive(uid, "rej"):
+                    ok, msg = await start_rejoin(uid, app.bot)
+                    if ok:
+                        logger.warning("watchdog resumed rejoin for %s", uid)
+                        await safe_notify(app.bot, uid,
+                            "🛠️ <b>WATCHDOG</b>\nRejoin task dead tha — auto restart kar diya.\n" + html.escape(msg))
+                    else:
+                        rej["running"] = False
+                        ud.save()
+                        logger.warning("watchdog could not resume %s: %s", uid, msg)
+        except Exception as e:
+            logger.exception("rejoin watchdog error: %s", e)
+        await asyncio.sleep(60)
 
 async def scraper_help_cmd(update, context):
     if not is_authorized(update.effective_user.id): return
@@ -6244,8 +6827,7 @@ async def scraper_help_cmd(update, context):
         "   /proc/stat CPU load: <30% = 1.0x, 30-60% = scaled,\n"
         "   >60% = 2.5x delay. Auto-clear cache on startup.\n\n"
         "7. <b>Resume on Restart</b>\n"
-        "   Checks user_data/*.json for running tasks\n"
-        "   and asks to resume or stop them.",
+        "   Running tasks auto-resume after restart.",
         parse_mode=ParseMode.HTML)
 
 async def adduser_cmd(update, context):
@@ -6396,6 +6978,7 @@ def main():
             logger.error("Storage init crash: %s", e)
             application.create_task(_storage_retry(application))
         application.create_task(check_resume_tasks(application))
+        application.create_task(rejoin_watchdog(application))
 
     async def _post_shutdown(application):
         try:
