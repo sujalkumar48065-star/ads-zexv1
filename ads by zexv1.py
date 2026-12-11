@@ -6140,6 +6140,20 @@ async def message_handler(update, context):
                 parse_mode=ParseMode.HTML)
             return SEND_LINKS
 
+        # Save immediately. A Telegram send failure (429 flood) must never be
+        # able to throw away links the user just pasted.
+        _rej = ud.data["rej"]
+        _pre_added = 0
+        for _link in links:
+            if _link not in _rej["approved"]:
+                _rej["approved"].append(_link)
+                _pre_added += 1
+            if _link in _rej.get("blacklist", []):
+                _rej["blacklist"].remove(_link)
+            _add_to_active_folder(ud, _link)
+        ud.save()
+        log_activity(user.id, "Links received: %d (saved immediately)" % len(links))
+
         target_folder = context.user_data.pop("target_folder", None)
         if target_folder:
             rej = ud.data["rej"]
@@ -6188,10 +6202,14 @@ async def message_handler(update, context):
         context.user_data["approval_index"] = 0
         context.user_data['_state'] = None
 
-        await update.message.reply_text(
-            f"🔍  Checking {len(links)} links for dead/invalid...",
-            parse_mode=ParseMode.HTML)
-        await auto_show_next_link(update.effective_user.id, context, update, ud)
+        try:
+            await update.message.reply_text(
+                "✅  <b>%d LINKS SAVED</b>\n"
+                "🔍 Ab dead/invalid check chal raha hai…" % len(links),
+                parse_mode=ParseMode.HTML)
+            await auto_show_next_link(update.effective_user.id, context, update, ud)
+        except Exception as e:
+            logger.warning("link approval UI failed (links saved): %s", e)
 
     # Folder name
     elif state == FOLDER_NAME:
@@ -7195,7 +7213,41 @@ async def check_resume_tasks(app: Application):
             ud = get_user_data(uid)
             rej = ud.data.get("rej", {})
             notices = []
-            was_running = (d.get("rej", {}).get("running")
+
+            # Self-heal: links can be cleared by mistake or by an old bug, but
+            # member_counts always remembers every group the engine has seen.
+            _mc = rej.get("member_counts") or {}
+            _bl = set(rej.get("blacklist") or [])
+            if not rej.get("approved") and _mc:
+                _restored = [l for l in _mc if l and l not in _bl]
+                if _restored:
+                    rej["approved"] = _restored
+                    rej["resume_pending"] = True
+                    rej["running"] = True
+                    rej["last_error"] = ""
+                    if not rej.get("folders") and len(_restored) > 10:
+                        _folders = []
+                        for _i in range(0, len(_restored), 10):
+                            _folders.append({
+                                "id": "auto_%d" % (_i // 10 + 1),
+                                "name": "Folder %d" % (_i // 10 + 1),
+                                "links": _restored[_i:_i + 10],
+                                "created": datetime.now().isoformat(),
+                            })
+                        rej["folders"] = _folders
+                    notices.append("♻️ Restored <b>%d</b> groups from engine memory"
+                                   % len(_restored))
+            try:
+                if int(rej.get("failed_count") or 0) > 1000000:
+                    rej["failed_count"] = 0
+                    rej["stats_healed_v1"] = True
+                    notices.append("🧹 Legacy inflated failed-counter reset to 0")
+            except Exception:
+                pass
+            ud.save()
+
+            was_running = (rej.get("running")
+                           or d.get("rej", {}).get("running")
                            or any(isinstance(v, dict) and v.get("running")
                                   for k, v in d.items() if k.startswith("rej_")))
             if was_running:
@@ -7229,11 +7281,11 @@ async def check_resume_tasks(app: Application):
                     ud.data[k]["running"] = False
             if notices:
                 ud.save()
-                await app.bot.send_message(
-                    chat_id=uid,
-                    text=("🤖  <b>BOT RESTARTED — AUTO RECOVERY</b>\n"
-                          "━━━━━━━━━━━━━━━━━━\n" + "\n".join("• " + n for n in notices) +
-                          "\n\nEngine self-healing ON hai."),
+                await send_guarded(
+                    app.bot, uid,
+                    "🤖  <b>BOT RESTARTED — AUTO RECOVERY</b>\n"
+                    "━━━━━━━━━━━━━━━━━━\n" + "\n".join("• " + n for n in notices) +
+                    "\n\nEngine self-healing ON hai.",
                     parse_mode=ParseMode.HTML)
         except Exception as e:
             logger.error(f"Resume check for {uid}: {e}")
