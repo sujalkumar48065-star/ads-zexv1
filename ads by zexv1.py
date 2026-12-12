@@ -141,7 +141,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v6.2-LIVE"
+BUILD_TAG = "v6.3-LINKS"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -1112,42 +1112,85 @@ async def human_wait(extra_variance=0):
     await asyncio.sleep(total)
 
 def normalize_link(text):
-    seen = set()
-    def add(link):
-        link = link.rstrip('/').rstrip('.')
-        if link not in seen:
-            seen.add(link)
-            return link
-        return None
-    text = text.strip()
+    """Bullet-proof link parser.
+
+    Accepts anything a human can paste: full URLs, bare t.me, telegram.me,
+    telegram.dog, tg://join, joinchat, @username, '+hash', numbered lists,
+    comma/pipe separated links, invisible unicode, query strings, uppercase.
+    """
     if not text:
         return []
-    # 1) Full URLs: https://t.me/... or http://t.me/...
-    for m in re.finditer(r'https?://t\.me/([^\s<>"\'\]\)]+)', text):
-        raw = m.group(0)
-        link = add(raw)
-    # 2) Bare t.me/... paths (no protocol) — min 5 chars, not pure number
-    for m in re.finditer(r'(?<!https://)(?<!http://)t\.me/([a-zA-Z0-9_+\-]{5,})', text):
-        path = m.group(1)
-        if not path.lstrip('+').isdigit():
-            link = add("https://" + m.group(0))
-    # 3) @username patterns
-    for m in re.finditer(r'(?<!\w)@([a-zA-Z0-9_]{5,32})(?!\w)', text):
-        link = add("https://t.me/" + m.group(1))
-    # 4) Numeric IDs (chat IDs) — fallback per-part
-    parts = re.split(r'[\s,;]+', text)
-    for part in parts:
+    if not isinstance(text, str):
+        text = str(text)
+    for ch in ("\u200b", "\u200c", "\u200d", "\u200e", "\u200f",
+               "\ufeff", "\u2060"):
+        text = text.replace(ch, "")
+    text = text.replace("\xa0", " ")
+    text = re.sub(r'(?i)https?://(?:www\.)?telegram\.me/', 'https://t.me/', text)
+    text = re.sub(r'(?i)(?:www\.)?telegram\.me/', 't.me/', text)
+    text = re.sub(r'(?i)(?:www\.)?telegram\.dog/', 't.me/', text)
+    text = re.sub(r'(?i)(?:www\.)?t\.me/', 't.me/', text)
+
+    out, seen = [], set()
+
+    def emit(raw):
+        link = raw.strip().strip("<>\"'`[]{}()（）")
+        link = link.rstrip("/.,;:!?，。；：、")
+        if not link:
+            return
+        low = link.lower()
+        if low.startswith("tg://join"):
+            m = re.search(r'invite=([A-Za-z0-9_+\-]+)', link, re.I)
+            if not m:
+                return
+            link = "https://t.me/+" + m.group(1)
+        elif low.startswith("tg://resolve"):
+            m = re.search(r'domain=([A-Za-z0-9_]+)', link, re.I)
+            if not m:
+                return
+            link = "https://t.me/" + m.group(1)
+        else:
+            link = link.split("?")[0].split("#")[0]
+            link = re.sub(r'(?i)^(?:https?://)?(?:www\.)?', '', link)
+            if not link.lower().startswith("t.me/"):
+                return
+            link = re.sub(r'(?i)^t\.me/joinchat/([A-Za-z0-9_\-]+)$',
+                          r'https://t.me/+\1', link)
+            if link.lower().startswith("t.me/"):
+                link = "https://" + link
+        link = link.rstrip("/.,;:!?")
+        if link not in seen:
+            seen.add(link)
+            out.append(link)
+
+    # 1) any token that contains a Telegram host
+    for m in re.finditer(
+            r'(?i)(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>"\'`]+',
+            text):
+        for piece in re.split(r'[,;|，；]+', m.group(0)):
+            emit(piece)
+    # 2) tg:// deep links
+    for m in re.finditer(
+            r'(?i)tg://(?:join\?invite=|resolve\?domain=)[A-Za-z0-9_+\-]+', text):
+        emit(m.group(0))
+    # 3) @username
+    for m in re.finditer(r'(?<![\w@])@([A-Za-z][A-Za-z0-9_]{3,31})(?!\w)', text):
+        emit("https://t.me/" + m.group(1))
+    # 4) bare invite hash: +AbCdEfGhIjKl
+    for m in re.finditer(r'(?<![\w/])\+([A-Za-z0-9_\-]{10,})', text):
+        emit("https://t.me/+" + m.group(1))
+    # 5) numeric chat ids
+    for part in re.split(r'[\s,;|]+', text):
         part = part.strip()
-        if not part:
-            continue
         if re.match(r'^-?\d+$', part):
             if part.startswith("-100"):
-                add("https://t.me/c/" + part[4:])
+                emit("https://t.me/c/" + part[4:])
             elif part.startswith("-"):
-                add(part)
+                emit(part)
             elif len(part) >= 9:
-                add("https://t.me/c/" + part)
-    return list(seen)
+                emit("https://t.me/c/" + part)
+    return out
+
 
 async def check_link_dead(client, link):
     try:
@@ -6144,9 +6187,32 @@ async def message_handler(update, context):
 
     # Rejoin links
     elif state == SEND_LINKS:
-        links = normalize_link(msg)
+        _raw = msg or ""
+        try:
+            if not _raw and getattr(update.message, "caption", None):
+                _raw = update.message.caption
+            for _ent in (getattr(update.message, "entities", None) or []):
+                _u = getattr(_ent, "url", None)
+                if _u:
+                    _raw += "\n" + _u
+            for _ent in (getattr(update.message, "caption_entities", None) or []):
+                _u = getattr(_ent, "url", None)
+                if _u:
+                    _raw += "\n" + _u
+        except Exception:
+            pass
+        links = normalize_link(_raw)
         if not links:
-            await update.message.reply_text("❌  No valid links found. Try again or /cancel",
+            preview = (_raw or "(empty message)").strip()[:160]
+            await update.message.reply_text(
+                "❌  <b>KOI VALID LINK NAHI MILA</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Maine ye text receive kiya:\n"
+                "<blockquote expandable><code>%s</code></blockquote>\n\n"
+                "Aise bhejo (ek line me ek):\n"
+                "<code>https://t.me/+AbCdEfGhIjK</code>\n"
+                "<code>t.me/MyChannel</code>\n"
+                "<code>@MyChannel</code>" % html.escape(preview),
                 parse_mode=ParseMode.HTML)
             return SEND_LINKS
 
