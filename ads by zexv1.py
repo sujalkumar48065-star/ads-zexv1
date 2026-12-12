@@ -141,7 +141,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v6.4-LINKS"
+BUILD_TAG = "v6.5-FASTLINK"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -1211,6 +1211,135 @@ async def check_link_dead(client, link):
     except Exception:
         return True
 
+
+async def _check_link_fast(client, link, timeout=15):
+    """Validate a link without joining. Returns (valid, reason)."""
+    low = link.lower()
+    try:
+        if "t.me/c/" in low:
+            return False, "internal /c/ link (joinable nahi)"
+        if "t.me/+" in low or "joinchat" in low or low.rstrip("/").split("/")[-1].startswith("+"):
+            h = link.split("/")[-1].replace("+", "")
+            inv = await asyncio.wait_for(client(CheckChatInviteRequest(h)), timeout=timeout)
+            from telethon.tl.types import ChatInviteAlready, ChatInvite, ChatInvitePeek
+            if isinstance(inv, (ChatInviteAlready, ChatInvite, ChatInvitePeek)):
+                return True, ""
+            return True, ""
+        await asyncio.wait_for(client.get_entity(link), timeout=timeout)
+        return True, ""
+    except asyncio.TimeoutError:
+        return False, "timeout %ss" % timeout
+    except FloodWaitError as e:
+        return False, "FLOODWAIT %ds" % int(getattr(e, "seconds", 0) or 0)
+    except InviteHashExpiredError:
+        return False, "invite expired"
+    except InviteHashInvalidError:
+        return False, "invite invalid"
+    except (ChannelPrivateError, ChannelInvalidError):
+        return False, "private / invalid"
+    except (UsernameNotOccupiedError, UsernameInvalidError, ValueError):
+        return False, "username/link invalid"
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, str(e)[:60])
+
+
+async def validate_links_bg(user_id, bot, links):
+    """Validate newly added links in PARALLEL, quickly.
+
+    Valid  -> approved (+ active folder)
+    Invalid-> blacklisted with reason
+    Never blocks the handler. Sends one rich summary when done.
+    """
+    ud = get_user_data(user_id)
+    rej = ud.data["rej"]
+    links = list(dict.fromkeys([l for l in (links or []) if l]))
+    if not links:
+        return
+
+    # pick one usable account
+    phone = None
+    for ph, a in ud.data.get("acc", {}).items():
+        if a.get("active", True) and a.get("ss"):
+            phone = ph
+            break
+
+    client = None
+    if phone:
+        try:
+            client = await get_client(phone, ud)
+        except Exception as e:
+            logger.warning("validate: client error %s", e)
+            client = None
+
+    valid, invalid = [], {}
+    note = ""
+    if not client:
+        # cannot verify -> keep links safe, do not destroy user data
+        valid = list(links)
+        note = "verify skip — koi account connect nahi hua (links safe hain)"
+    else:
+        sem = asyncio.Semaphore(6)
+        async def _one(link):
+            async with sem:
+                ok, reason = await _check_link_fast(client, link)
+                if ok:
+                    valid.append(link)
+                else:
+                    invalid[link] = reason
+        await asyncio.gather(*[_one(l) for l in links])
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+    # apply results
+    added = 0
+    for link in valid:
+        if link not in rej["approved"]:
+            rej["approved"].append(link)
+            added += 1
+        if link in rej.get("blacklist", []):
+            rej["blacklist"].remove(link)
+        _add_to_active_folder(ud, link)
+    for link, reason in invalid.items():
+        if link in rej.get("approved", []):
+            rej["approved"].remove(link)
+        if link not in rej.get("blacklist", []):
+            rej["blacklist"].append(link)
+        rej.setdefault("link_audit", {})[link] = {
+            "ok": False, "reason": reason,
+            "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    audit = rej.get("link_audit", {})
+    if len(audit) > 500:
+        for k in list(audit.keys())[:len(audit) - 500]:
+            audit.pop(k, None)
+    rej["last_scan"] = {"total": len(links), "valid": len(valid),
+                        "invalid": len(invalid),
+                        "at": datetime.now().strftime("%H:%M:%S")}
+    ud.save()
+
+    # rich summary
+    lines = ["TOTAL     %d" % len(links),
+             "VALID     %d" % len(valid),
+             "INVALID   %d" % len(invalid)]
+    body = ui_header("🔍", "LINK CHECK DONE", "parallel • %d links" % len(links)) + "\n\n" + ui_pre(lines)
+    if invalid:
+        shown = ["%s\n   ↳ %s" % (esc(l), esc(r)) for l, r in list(invalid.items())[:12]]
+        body += "\n\n❌ <b>Rejected</b>\n" + ui_quote(shown, expandable=len(invalid) > 4)
+    if valid:
+        shown = [esc(l) for l in valid[:12]]
+        body += "\n\n✅ <b>Approved</b>\n" + ui_quote(shown, expandable=len(valid) > 4)
+    if note:
+        body += "\n\n<i>%s</i>" % esc(note)
+    if bot is not None:
+        try:
+            await send_guarded(bot, user_id, body, parse_mode=ParseMode.HTML,
+                               reply_markup=rejoin_menu(ud))
+        except Exception as e:
+            logger.warning("validate summary send failed: %s", e)
+    log_activity(user_id, "Link check: %d valid / %d invalid" % (len(valid), len(invalid)))
+
+
 async def auto_show_next_link(uid, context, msg_or_query, ud):
     queue = context.user_data.get("approval_queue", [])
     idx = context.user_data.get("approval_index", 0)
@@ -1599,21 +1728,44 @@ def accounts_menu(ud):
 
 def accounts_overview(ud):
     accs = ud.data.get("acc", {})
+    rej = ud.data.get("rej", {})
+    workers = rej.get("workers") or {}
     rows = []
+    live_n = 0
     for ph, a in accs.items():
         flag = "🟢" if a.get("active", True) else "🔴"
-        name = esc(a.get("name") or "—")[:24]
+        name = esc(a.get("name") or "—")[:20]
         sess = "✅" if a.get("ss") else "❌"
-        rows.append("%s  <code>…%s</code>  <b>%s</b>\n     session %s   •   %s"
-                    % (flag, esc(ph[-4:]), name, sess,
-                       "rejoin ON" if a.get("active", True) else "rejoin OFF"))
+        w = workers.get(ph)
+        if w:
+            live_n += 1
+            state = esc(str(w.get("state", "?")))
+            grp = str(w.get("group", "-")).replace("https://t.me/", "").replace("t.me/", "")[:18]
+            act = "%s  <i>%s</i>" % (state, grp)
+            cnt = "J%d • L%d • F%d" % (w.get("joined", 0), w.get("left", 0), w.get("failed", 0))
+        else:
+            act = "disabled" if not a.get("active", True) else "idle"
+            cnt = ""
+        line = "%s <code>…%s</code> <b>%s</b>  sess %s\n     %s  %s" % (
+            flag, esc(ph[-4:]), name, sess, act, cnt)
+        err = CLIENT_ERRORS.get(ph)
+        if err:
+            line += "\n     ⚠️ <i>%s</i>" % esc(str(err)[:70])
+        rows.append(line)
     if not rows:
         body = "<i>Koi account add nahi hai. Neeche ➕ Add Account dabao.</i>"
     else:
-        body = ui_quote(rows, expandable=len(rows) > 4)
+        body = ui_quote(rows, expandable=len(rows) > 3)
     active = len([p for p in accs if accs[p].get("active", True)])
-    return (ui_header("👤", "ACCOUNTS", "Sessions • proxy • rejoin status") + "\n\n" +
-            ui_pre(["TOTAL      %d" % len(accs), "ACTIVE     %d" % active]) + "\n" + body)
+    head = ui_header("👤", "ACCOUNTS", "sessions • live rejoin • errors")
+    stat = ui_pre(["TOTAL      %d" % len(accs),
+                   "ACTIVE     %d" % active,
+                   "LIVE       %d" % live_n,
+                   "ENGINE     %s" % ("RUNNING" if rej.get("running") else "STOPPED")])
+    tail = ""
+    if rej.get("last_error"):
+        tail = "\n\n⚠️ <b>Last engine error</b>\n" + ui_quote([esc(str(rej.get("last_error"))[:160])])
+    return head + "\n\n" + stat + "\n" + body + tail
 
 
 def rejoin_folder_label(ud):
@@ -5824,6 +5976,8 @@ async def button_handler(update, context):
                 link = queue[idx]
                 if link not in ud.data["rej"]["denied"]:
                     ud.data["rej"]["denied"].append(link)
+                if link in ud.data["rej"].get("approved", []):
+                    ud.data["rej"]["approved"].remove(link)
                 ud.save()
                 idx += 1
                 context.user_data["approval_index"] = idx
@@ -6281,18 +6435,20 @@ async def message_handler(update, context):
                 parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
             return None
 
-        context.user_data["approval_queue"] = links
-        context.user_data["approval_index"] = 0
         context.user_data['_state'] = None
-
         try:
             await update.message.reply_text(
-                "✅  <b>%d LINKS SAVED</b>\n"
-                "🔍 Ab dead/invalid check chal raha hai…" % len(links),
-                parse_mode=ParseMode.HTML)
-            await auto_show_next_link(update.effective_user.id, context, update, ud)
+                ui_header("🔍", "LINKS RECEIVED", "%d links saved" % len(links)) + "\n\n" +
+                "Ab <b>parallel</b> check chal raha hai —\n"
+                "✅ valid seedha approve  •  ❌ invalid auto-blacklist\n"
+                "<i>Result turant neeche aayega.</i>",
+                parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
         except Exception as e:
-            logger.warning("link approval UI failed (links saved): %s", e)
+            logger.warning("link ack failed (links saved): %s", e)
+        try:
+            asyncio.create_task(validate_links_bg(update.effective_user.id, context.bot, links))
+        except Exception as e:
+            logger.warning("validate task spawn failed: %s", e)
 
     # Folder name
     elif state == FOLDER_NAME:
