@@ -141,7 +141,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v6.3-LINKS"
+BUILD_TAG = "v6.4-LINKS"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -6191,6 +6191,13 @@ async def message_handler(update, context):
         try:
             if not _raw and getattr(update.message, "caption", None):
                 _raw = update.message.caption
+            # .txt / .csv upload: links are often shared as a file
+            if getattr(update.message, "document", None):
+                _doc = update.message.document
+                if not _doc.file_size or _doc.file_size <= 2_000_000:
+                    _tf = await _doc.get_file()
+                    _blob = await _tf.download_as_bytearray()
+                    _raw += "\n" + bytes(_blob).decode("utf-8", "ignore")
             for _ent in (getattr(update.message, "entities", None) or []):
                 _u = getattr(_ent, "url", None)
                 if _u:
