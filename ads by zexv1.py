@@ -1256,12 +1256,13 @@ async def validate_links_bg(user_id, bot, links):
     if not links:
         return
 
-    # pick one usable account
-    phone = None
-    for ph, a in ud.data.get("acc", {}).items():
-        if a.get("active", True) and a.get("ss"):
-            phone = ph
-            break
+    # pick a usable account; prefer one NOT busy in the rejoin engine so we
+    # never open a second connection on an in-use session.
+    cands = [ph for ph, a in ud.data.get("acc", {}).items()
+             if a.get("active", True) and a.get("ss")]
+    busy = set((rej.get("workers") or {}).keys())
+    free = [ph for ph in cands if ph not in busy]
+    phone = (free or cands or [None])[0]
 
     client = None
     if phone:
