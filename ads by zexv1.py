@@ -141,7 +141,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v6.5-FASTLINK"
+BUILD_TAG = "v6.6-STABLE"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -2299,7 +2299,7 @@ async def _throttled_notify(shared, bot, user_id, phone, text):
     rec = shared["notify"].setdefault("__global__", {"last": 0.0, "pending": ""})
     rec["pending"] = "%s\n<i>%s</i>" % (text, ("…%s" % phone[-4:]) if len(phone) >= 4 else "")
     now = time.time()
-    if now - rec["last"] >= 20.0:
+    if now - rec["last"] >= 60.0:
         rec["last"] = now
         payload = rec["pending"]
         rec["pending"] = ""
@@ -2313,7 +2313,7 @@ async def _rejoin_heartbeat(ud, shared, bot, user_id):
         rej["workers"] = {p: dict(w) for p, w in shared.get("workers", {}).items()}
         now_n = time.time()
         for _slot, rec in list(shared.get("notify", {}).items()):
-            if rec.get("pending") and now_n - rec.get("last", 0.0) >= 20.0:
+            if rec.get("pending") and now_n - rec.get("last", 0.0) >= 60.0:
                 payload = rec["pending"]
                 rec["pending"] = ""
                 rec["last"] = now_n
@@ -7542,44 +7542,90 @@ async def check_resume_tasks(app: Application):
 
 
 async def rejoin_watchdog(app: Application):
-    """If running=True but no live task, restart automatically (post-crash / spin-down)."""
+    """If running=True but the engine is dead OR its heartbeat is stale, restart it.
+
+    This is the last line of defence against a hung Telethon call, a GC'd
+    restart task, or a free-tier spin-down/restart.
+    """
     await asyncio.sleep(20)
     while True:
         try:
-            for uid in list(USER_DATA_CACHE.keys()):
-                ud = USER_DATA_CACHE.get(uid)
-                if not ud:
+            uids = set(USER_DATA_CACHE.keys())
+            try:
+                for key in STORAGE.list_keys("user:"):
+                    if key.endswith(":data"):
+                        try:
+                            uids.add(int(key.split(":")[1]))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            for uid in list(uids):
+                try:
+                    ud = get_user_data(uid)
+                except Exception:
                     continue
                 rej = ud.data.get("rej", {})
-                if rej.get("running") and not task_alive(uid, "rej"):
-                    now_ts = time.time()
-                    if now_ts < float(rej.get("_watchdog_next") or 0):
-                        continue
-                    ok, msg = await start_rejoin(uid, app.bot)
-                    if ok:
-                        rej["resume_pending"] = False
-                        rej["resume_tries"] = 0
-                        rej["_watchdog_next"] = 0
-                        ud.save()
-                        logger.warning("watchdog resumed rejoin for %s", uid)
+                if not rej.get("running"):
+                    continue
+                alive = task_alive(uid, "rej")
+                # heartbeat age (seconds)
+                stale = False
+                hb = rej.get("last_heartbeat") or ""
+                if not hb:
+                    stale = not alive
+                else:
+                    try:
+                        hh, mm, ss = [int(x) for x in hb.split(":")]
+                        nowdt = datetime.now()
+                        hb_dt = nowdt.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+                        age = (nowdt - hb_dt).total_seconds()
+                        if age < -60:
+                            age += 86400
+                        stale = age > 240
+                    except Exception:
+                        stale = False
+                if alive and not stale:
+                    continue
+                now_ts = time.time()
+                if now_ts < float(rej.get("_watchdog_next") or 0):
+                    continue
+                if alive:
+                    # cancel the hung/blocked engine before starting a fresh one
+                    try:
+                        t = active_tasks.get(uid, {}).get("rej")
+                        if t and not t.done():
+                            t.cancel()
+                        active_tasks.get(uid, {}).pop("rej", None)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.5)
+                ok, msg = await start_rejoin(uid, app.bot)
+                if ok:
+                    rej["resume_pending"] = False
+                    rej["resume_tries"] = 0
+                    rej["_watchdog_next"] = 0
+                    rej["last_error"] = ""
+                    ud.save()
+                    logger.warning("watchdog resumed rejoin for %s (%s)", uid, msg)
+                    await safe_notify(app.bot, uid,
+                        "🛠️ <b>WATCHDOG</b>\nRejoin engine ruk gaya tha — auto restart kar diya.")
+                else:
+                    tries = int(rej.get("resume_tries") or 0) + 1
+                    rej["resume_tries"] = tries
+                    rej["resume_pending"] = True
+                    rej["last_error"] = msg
+                    rej["_watchdog_next"] = now_ts + min(300, 20 * tries)
+                    ud.save()
+                    logger.warning("watchdog could not resume %s (try %d): %s", uid, tries, msg)
+                    if tries in (3, 10, 25):
                         await safe_notify(app.bot, uid,
-                            "🛠️ <b>WATCHDOG</b>\nRejoin task dead tha — auto restart kar diya.\n" + html.escape(msg))
-                    else:
-                        tries = int(rej.get("resume_tries") or 0) + 1
-                        rej["resume_tries"] = tries
-                        rej["resume_pending"] = True
-                        rej["last_error"] = msg
-                        rej["_watchdog_next"] = now_ts + min(600, 30 * tries)
-                        ud.save()
-                        logger.warning("watchdog could not resume %s (try %d): %s", uid, tries, msg)
-                        if tries in (3, 10, 25):
-                            await safe_notify(app.bot, uid,
-                                "🛠️ <b>REJOIN RETRY %d</b>\nreason: <code>%s</code>\n"
-                                "Engine chalu rahega aur khud retry karta rahega."
-                                % (tries, html.escape(str(msg)[:140])))
+                            "🛠️ <b>REJOIN RETRY %d</b>\nreason: <code>%s</code>"
+                            % (tries, html.escape(str(msg)[:140])))
         except Exception as e:
             logger.exception("rejoin watchdog error: %s", e)
         await asyncio.sleep(60)
+
 
 async def scraper_help_cmd(update, context):
     if not is_authorized(update.effective_user.id): return
@@ -7691,18 +7737,28 @@ def _start_keep_alive():
            or os.environ.get("RENDER_WEB_URL") or "")
     if not ext and os.environ.get("RENDER_EXTERNAL_HOSTNAME"):
         ext = "https://" + os.environ["RENDER_EXTERNAL_HOSTNAME"]
-    url = (ext.rstrip("/") + "/health") if ext else f"http://127.0.0.1:{port}/health"
-    interval = max(60, int(os.environ.get("SELF_PING_INTERVAL", "600")))
+    if not ext:
+        ext = "https://ads-zexv1.onrender.com"
+    url = ext.rstrip("/")
+    if not url.endswith("/health"):
+        url = url + "/health"
+    interval = max(120, int(os.environ.get("SELF_PING_INTERVAL", "300")))
 
     def _pinger():
+        time.sleep(20)          # first ping soon after boot
+        first = True
         while True:
-            time.sleep(interval)
             try:
-                with urllib.request.urlopen(url, timeout=15) as r:
+                with urllib.request.urlopen(url, timeout=20) as r:
                     r.read(1)
-                logger.debug(f"self-ping ok {url}")
+                if first:
+                    logger.info(f"self-ping ok {url} (keep-alive active)")
+                    first = False
+                else:
+                    logger.debug(f"self-ping ok {url}")
             except Exception as e:
                 logger.warning(f"self-ping fail {url}: {e}")
+            time.sleep(interval)
 
     threading.Thread(target=_pinger, daemon=True).start()
     logger.info(f"Self-ping keep-alive started: {url} every {interval}s")
