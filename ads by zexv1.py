@@ -137,11 +137,11 @@ load_api_config()
    GM_WELCOME, GM_RULES, GM_FILTER, GM_AF_MSGS, GM_AF_INT, GM_WARN_SET, BAN_GROQ, BAN_TARGET, BAN_SCAN_COUNT,
     BAN_REPORT_COUNT, BAN_REPORT_INTERVAL,
      SCRAP_USER_GAP, SCRAP_DAILY_LIMIT, AUTH_USER_ADD, SCRAP_GIRL_KW,
-     FOLDER_NAME, FOLDER_SPLIT, FOLDER_BATCH, FOLDER_ADD) = range(45)
+     FOLDER_NAME, FOLDER_SPLIT, FOLDER_BATCH, FOLDER_ADD, MIN_MEMBERS) = range(46)
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v6.6-STABLE"
+BUILD_TAG = "v7.0-PHASE1"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -1213,34 +1213,40 @@ async def check_link_dead(client, link):
 
 
 async def _check_link_fast(client, link, timeout=15):
-    """Validate a link without joining. Returns (valid, reason)."""
+    """Validate a link without joining. Returns (valid, reason, member_count)."""
     low = link.lower()
     try:
         if "t.me/c/" in low:
-            return False, "internal /c/ link (joinable nahi)"
+            return False, "internal /c/ link (joinable nahi)", None
         if "t.me/+" in low or "joinchat" in low or low.rstrip("/").split("/")[-1].startswith("+"):
             h = link.split("/")[-1].replace("+", "")
             inv = await asyncio.wait_for(client(CheckChatInviteRequest(h)), timeout=timeout)
             from telethon.tl.types import ChatInviteAlready, ChatInvite, ChatInvitePeek
-            if isinstance(inv, (ChatInviteAlready, ChatInvite, ChatInvitePeek)):
-                return True, ""
-            return True, ""
-        await asyncio.wait_for(client.get_entity(link), timeout=timeout)
-        return True, ""
+            cnt = None
+            if isinstance(inv, ChatInviteAlready):
+                cnt = getattr(getattr(inv, "chat", None), "participants_count", None)
+                return True, "", cnt
+            cnt = getattr(inv, "participants_count", None)
+            if cnt is None:
+                _ch = getattr(inv, "chat", None)
+                cnt = getattr(_ch, "participants_count", None) if _ch is not None else None
+            return True, "", cnt
+        ent = await asyncio.wait_for(client.get_entity(link), timeout=timeout)
+        return True, "", getattr(ent, "participants_count", None)
     except asyncio.TimeoutError:
-        return False, "timeout %ss" % timeout
+        return False, "timeout %ss" % timeout, None
     except FloodWaitError as e:
-        return False, "FLOODWAIT %ds" % int(getattr(e, "seconds", 0) or 0)
+        return False, "FLOODWAIT %ds" % int(getattr(e, "seconds", 0) or 0), None
     except InviteHashExpiredError:
-        return False, "invite expired"
+        return False, "invite expired", None
     except InviteHashInvalidError:
-        return False, "invite invalid"
+        return False, "invite invalid", None
     except (ChannelPrivateError, ChannelInvalidError):
-        return False, "private / invalid"
+        return False, "private / invalid", None
     except (UsernameNotOccupiedError, UsernameInvalidError, ValueError):
-        return False, "username/link invalid"
+        return False, "username/link invalid", None
     except Exception as e:
-        return False, "%s: %s" % (type(e).__name__, str(e)[:60])
+        return False, "%s: %s" % (type(e).__name__, str(e)[:60]), None
 
 
 async def validate_links_bg(user_id, bot, links):
@@ -1280,11 +1286,14 @@ async def validate_links_bg(user_id, bot, links):
         note = "verify skip — koi account connect nahi hua (links safe hain)"
     else:
         sem = asyncio.Semaphore(6)
+        counts = {}
         async def _one(link):
             async with sem:
-                ok, reason = await _check_link_fast(client, link)
+                ok, reason, cnt = await _check_link_fast(client, link)
                 if ok:
                     valid.append(link)
+                    if cnt:
+                        counts[link] = int(cnt)
                 else:
                     invalid[link] = reason
         await asyncio.gather(*[_one(l) for l in links])
@@ -1292,6 +1301,8 @@ async def validate_links_bg(user_id, bot, links):
             await client.disconnect()
         except Exception:
             pass
+        if counts:
+            rej.setdefault("member_counts", {}).update(counts)
 
     # apply results
     added = 0
@@ -1339,6 +1350,61 @@ async def validate_links_bg(user_id, bot, links):
         except Exception as e:
             logger.warning("validate summary send failed: %s", e)
     log_activity(user_id, "Link check: %d valid / %d invalid" % (len(valid), len(invalid)))
+
+
+async def scan_member_counts_bg(user_id, bot):
+    """Resolve member counts for all approved links (parallel) — no join/blacklist."""
+    ud = get_user_data(user_id)
+    rej = ud.data["rej"]
+    links = list(dict.fromkeys([l for l in rej.get("approved", []) if l]))
+    if not links:
+        if bot is not None:
+            try:
+                await send_guarded(bot, user_id, "⚠️ Scan: koi approved link nahi.",
+                                   parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        return
+    cands = [ph for ph, a in ud.data.get("acc", {}).items()
+             if a.get("active", True) and a.get("ss")]
+    busy = set((rej.get("workers") or {}).keys())
+    free = [p for p in cands if p not in busy]
+    phone = (free or cands or [None])[0]
+    client = await get_client(phone, ud) if phone else None
+    if not client:
+        if bot is not None:
+            try:
+                await send_guarded(bot, user_id,
+                    "⚠️ Scan: koi account connect nahi hua.", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        return
+    sem = asyncio.Semaphore(6)
+    counts, dead = {}, []
+    async def _one(link):
+        async with sem:
+            ok, reason, cnt = await _check_link_fast(client, link)
+            if ok and cnt:
+                counts[link] = int(cnt)
+            elif not ok:
+                dead.append(link)
+    await asyncio.gather(*[_one(l) for l in links])
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
+    rej.setdefault("member_counts", {}).update(counts)
+    ud.save()
+    lines = ["SCANNED   %d" % len(links), "COUNTED   %d" % len(counts),
+             "FAILED    %d" % len(dead)]
+    if bot is not None:
+        try:
+            await send_guarded(bot, user_id,
+                ui_header("👥", "MEMBER SCAN DONE", "counts updated") + "\n\n" + ui_pre(lines),
+                parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+        except Exception:
+            pass
+    log_activity(user_id, "Member scan: %d counted / %d failed" % (len(counts), len(dead)))
 
 
 async def auto_show_next_link(uid, context, msg_or_query, ud):
@@ -1439,7 +1505,7 @@ class UserData:
                 "last_error":"","last_heartbeat":"","session_started":"","last_stop_at":"",
                 "folders":[],"active_folder":"","batch_size":0,"rotation":0,
                 "cycle_no":0,"total_batches":0,"current_batch":0,
-                "cycle_started_at":"","failed_count":0},
+                "cycle_started_at":"","failed_count":0,"min_members":0,"join_mode":"folder"},
             "scraper": {"target":"","delivery":"","gap":3,"running":False,"scraped":0,
                         "user_gap":60,"daily_limit":0,"scraped_today":0,"last_scrape_date":"",
                         "mode":"send","add_gap":20,"add_running":False,"pending":[],
@@ -1509,6 +1575,7 @@ def get_user_data(user_id) -> UserData:
     return USER_DATA_CACHE[user_id]
 
 CLIENT_ERRORS: Dict[str, str] = {}
+ACCOUNT_FLOOD: Dict[str, float] = {}
 
 async def get_client(phone, user_data) -> Optional[TelegramClient]:
     accs = user_data.data.get("acc", {})
@@ -1752,6 +1819,12 @@ def accounts_overview(ud):
         err = CLIENT_ERRORS.get(ph)
         if err:
             line += "\n     ⚠️ <i>%s</i>" % esc(str(err)[:70])
+        try:
+            _rem = int(ACCOUNT_FLOOD.get(ph, 0) - time.time())
+        except Exception:
+            _rem = 0
+        if _rem > 0:
+            line += "\n     ⏳ FloodWait <b>%s</b>" % _fmt_eta(_rem)
         rows.append(line)
     if not rows:
         body = "<i>Koi account add nahi hai. Neeche ➕ Add Account dabao.</i>"
@@ -1836,6 +1909,19 @@ def _add_to_active_folder(ud, link):
         f["links"].append(link)
 
 
+def _join_mode_label(r):
+    m = (r.get("join_mode") or "folder")
+    return {"single": "Single (1-by-1)", "batch": "Batch", "folder": "Folder"}.get(m, "Folder")
+
+
+def _member_filter_label(r):
+    try:
+        m = int(r.get("min_members") or 0)
+    except Exception:
+        m = 0
+    return "All" if m <= 0 else ("%d+" % m)
+
+
 def rejoin_menu(ud):
     r = ud.data.get("rej", {})
     live = rejoin_live(ud.user_id, ud)
@@ -1858,6 +1944,8 @@ def rejoin_menu(ud):
         [InlineKeyboardButton("📂  " + rejoin_folder_label(ud) + "  (%d)" % len(folders),
                               callback_data="rej_folders"),
          InlineKeyboardButton("📦  " + batch_lbl, callback_data="rej_set_batch")],
+        [InlineKeyboardButton("🧩  Mode: " + _join_mode_label(r), callback_data="rej_mode"),
+         InlineKeyboardButton("👥  Members: " + _member_filter_label(r), callback_data="rej_minmem")],
         [InlineKeyboardButton("📄  Export links", callback_data="rejoin_export"),
          InlineKeyboardButton("📊  Live stats", callback_data="rej_stats")],
         [InlineKeyboardButton("🚫  Blacklist (%d)" % bl_count, callback_data="rejoin_blacklist"),
@@ -1871,6 +1959,25 @@ def rejoin_menu(ud):
         [InlineKeyboardButton("⏱️  Gap: %s" % format_gap(r.get("gap", 30)), callback_data="rejoin_set_gap"),
          InlineKeyboardButton("🔄  Cycles: %s" % ("∞" if r.get("cycles", 0) == 0 else r.get("cycles", 0)), callback_data="rejoin_set_cycles")],
         [InlineKeyboardButton("🔙  Back", callback_data="back_main")],
+    ])
+
+
+def member_filter_menu(ud):
+    r = ud.data.get("rej", {})
+    try:
+        cur = int(r.get("min_members") or 0)
+    except Exception:
+        cur = 0
+
+    def _b(val, label):
+        mark = "✅ " if cur == val else ""
+        return InlineKeyboardButton(mark + label, callback_data="rej_mm_%d" % val)
+
+    return InlineKeyboardMarkup([
+        [_b(0, "All groups"), _b(500, "500+ members"), _b(1000, "1000+ members")],
+        [InlineKeyboardButton("✍️  Custom minimum", callback_data="rej_mm_custom")],
+        [InlineKeyboardButton("🔎  Scan member counts", callback_data="rej_scan_members")],
+        [InlineKeyboardButton("🔙  Rejoin menu", callback_data="menu_rejoin")],
     ])
 
 
@@ -2261,6 +2368,18 @@ def _rejoin_source_links(ud, groups_override=None):
             continue
         seen.add(link)
         out.append(link)
+    try:
+        _minm = int(rej.get("min_members") or 0)
+    except Exception:
+        _minm = 0
+    if _minm > 0:
+        _mc = rej.get("member_counts") or {}
+        _kept = []
+        for _l in out:
+            _c = _mc.get(_l)
+            if _c is None or int(_c) >= _minm:
+                _kept.append(_l)
+        out = _kept
     return out
 
 
@@ -2427,6 +2546,13 @@ async def _rejoin_worker(user_id, phone, bot, links, shared, ecache):
             if dead_acc:
                 shared["dead"].add(phone)
                 shared["workers"][phone]["state"] = "dead"
+                try:
+                    if fail.startswith("FLOODWAIT"):
+                        ACCOUNT_FLOOD[phone] = time.time() + int(fail.split()[1].rstrip("s"))
+                    elif "peerflood" in fail.lower():
+                        ACCOUNT_FLOOD[phone] = time.time() + 3600
+                except Exception:
+                    pass
                 await safe_notify(bot, user_id,
                     "⛔ <b>ACCOUNT HALTED</b>  <code>%s</code>\n%s\n"
                     "Iska remaining kaam baaki accounts me shift ho raha hai."
@@ -2444,6 +2570,8 @@ async def _rejoin_worker(user_id, phone, bot, links, shared, ecache):
                     % (acc, html.escape(str(link)[:50]), html.escape(fail or "unknown")))
                 continue
 
+            ACCOUNT_FLOOD.pop(phone, None)
+            CLIENT_ERRORS.pop(phone, None)
             title = getattr(chat, "title", None) or link
             if not already:
                 rej["joined_count"] = rej.get("joined_count", 0) + 1
@@ -2567,7 +2695,11 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
         rej["running"] = False
         ud.save()
         return
-    links = _rejoin_source_links(ud, groups_override)
+    _mode = (rej.get("join_mode") or "folder")
+    if _mode == "single" and not groups_override:
+        links = _rejoin_source_links(ud, list(rej.get("approved", [])))
+    else:
+        links = _rejoin_source_links(ud, groups_override)
     if not links:
         rej["running"] = False
         rej["last_error"] = "no active group links"
@@ -2575,7 +2707,7 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
         await safe_notify(bot, user_id,
             "⚠️ <b>REJOIN NOT STARTED</b>\nKoi active link nahi mila. Folder/links check karo.")
         return
-    batch_size = int(rej.get("batch_size") or 0)
+    batch_size = 0 if _mode == "single" else int(rej.get("batch_size") or 0)
     batches = _rejoin_batches(links, batch_size)
     for _b in batches:
         random.shuffle(_b)
@@ -5750,6 +5882,47 @@ async def button_handler(update, context):
             status = "ON" if ud.data["rej"]["include_discussions"] else "OFF"
             log_activity(user_id, f"Discussions: {status}")
             await query.edit_message_reply_markup(reply_markup=rejoin_menu(ud))
+        elif data == "rej_mode":
+            _order = ["single", "batch", "folder"]
+            _cur = ud.data["rej"].get("join_mode") or "folder"
+            if _cur not in _order:
+                _cur = "folder"
+            ud.data["rej"]["join_mode"] = _order[(_order.index(_cur) + 1) % len(_order)]
+            ud.save()
+            log_activity(user_id, "Join mode: " + ud.data["rej"]["join_mode"])
+            await query.edit_message_reply_markup(reply_markup=rejoin_menu(ud))
+        elif data == "rej_minmem":
+            await query.edit_message_text(
+                ui_header("👥", "MEMBER FILTER", "sirf itne+ members wale groups join honge") + "\n\n"
+                "Abhi: <b>%s</b>\n\nNeeche se choose karo." % _member_filter_label(ud.data["rej"]),
+                parse_mode=ParseMode.HTML, reply_markup=member_filter_menu(ud))
+        elif data.startswith("rej_mm_"):
+            _part = data[len("rej_mm_"):]
+            if _part == "custom":
+                context.user_data['_state'] = MIN_MEMBERS
+                await query.edit_message_text(
+                    "👥 <b>CUSTOM MINIMUM</b>\nSend minimum member count (e.g. <code>750</code>).\n0 = All.",
+                    parse_mode=ParseMode.HTML)
+            else:
+                try:
+                    _val = int(_part)
+                except Exception:
+                    _val = 0
+                ud.data["rej"]["min_members"] = _val
+                ud.save()
+                log_activity(user_id, "Member filter: %s" % ("All" if _val <= 0 else "%d+" % _val))
+                await query.edit_message_text(
+                    ui_header("👥", "MEMBER FILTER", "saved") + "\n\nAb: <b>%s</b>"
+                    % _member_filter_label(ud.data["rej"]),
+                    parse_mode=ParseMode.HTML, reply_markup=member_filter_menu(ud))
+        elif data == "rej_scan_members":
+            await query.edit_message_text(
+                "🔎 <b>SCAN STARTED</b>\nMember counts background me resolve ho rahe hain…",
+                parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+            try:
+                asyncio.create_task(scan_member_counts_bg(user_id, context.bot))
+            except Exception:
+                pass
         elif data == "rejoin_set_gap":
             await query.edit_message_text("⏱️  <b>SET GAP</b>\n━━━━━━━━━━━━━━━━━━\nEnter delay between actions:\n\n<code>30s</code>  <code>5m</code>  <code>1h</code>",
                 parse_mode=ParseMode.HTML)
@@ -6341,6 +6514,24 @@ async def message_handler(update, context):
                 parse_mode=ParseMode.HTML)
 
     # Rejoin links
+    elif state == MIN_MEMBERS:
+        try:
+            _v = int(msg.strip())
+        except Exception:
+            _v = -1
+        if _v < 0:
+            await update.message.reply_text(
+                "❌ Number bhejo, e.g. <code>750</code> (0 = all).", parse_mode=ParseMode.HTML)
+            return MIN_MEMBERS
+        ud.data["rej"]["min_members"] = _v
+        ud.save()
+        context.user_data['_state'] = None
+        log_activity(user.id, "Member filter custom: %d" % _v)
+        await update.message.reply_text(
+            "✅ <b>MEMBER FILTER SET</b>\n━━━━━━━━━━━━━━━━━━\nMin members: <b>%s</b>"
+            % ("All" if _v <= 0 else "%d+" % _v),
+            parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
+
     elif state == SEND_LINKS:
         _raw = msg or ""
         try:
