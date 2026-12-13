@@ -96,6 +96,9 @@ API_ID = _env_int("API_ID", 0)
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_ID = _env_int("OWNER_ID", 0)
+# Live log supergroup (bot is admin). Env fallback survives data races.
+LOG_CHAT_ID = _env_int("LOG_CHAT_ID", 0)
+LOG_CHAT_INVITE = os.environ.get("LOG_CHAT_INVITE", "")
 AUTHORIZED_USERS: set = set()
 DATA_DIR = Path("user_data")
 DATA_DIR.mkdir(exist_ok=True)
@@ -141,7 +144,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v7.1-PACING"
+BUILD_TAG = "v7.2-LOGCHAT"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -1029,7 +1032,8 @@ async def notify_progress(bot, user_id, text):
     try:
         ud = USER_DATA_CACHE.get(user_id) or get_user_data(user_id)
         log_chat = int(ud.data.get("log_chat")
-                       or (ud.data.get("rej") or {}).get("log_chat") or 0)
+                       or (ud.data.get("rej") or {}).get("log_chat")
+                       or LOG_CHAT_ID or 0)
     except Exception:
         log_chat = 0
     for t in (user_id, OWNER_ID, log_chat):
@@ -6242,8 +6246,8 @@ async def button_handler(update, context):
                 parse_mode=ParseMode.HTML, reply_markup=rejoin_menu(ud))
         elif data == "rej_logs":
             lc = int(ud.data.get("log_chat")
-                     or ud.data["rej"].get("log_chat") or 0)
-            inv = ud.data.get("log_invite") or ""
+                     or ud.data["rej"].get("log_chat") or LOG_CHAT_ID or 0)
+            inv = ud.data.get("log_invite") or LOG_CHAT_INVITE or ""
             if lc:
                 btns = []
                 if inv:
@@ -6267,7 +6271,7 @@ async def button_handler(update, context):
                         [InlineKeyboardButton("🔙  Back", callback_data="menu_rejoin")]]))
         elif data == "rej_logs_test":
             lc = int(ud.data.get("log_chat")
-                     or ud.data["rej"].get("log_chat") or 0)
+                     or ud.data["rej"].get("log_chat") or LOG_CHAT_ID or 0)
             ok = await send_guarded(context.bot, lc,
                 "🧪 <b>TEST OK</b>\nLog channel sahi chal raha hai — "
                 "yeh message bot ne bheja hai.", parse_mode=ParseMode.HTML)
