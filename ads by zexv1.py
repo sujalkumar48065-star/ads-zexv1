@@ -144,7 +144,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v7.3-FILTER"
+BUILD_TAG = "v7.4-AUTORESUME"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -1702,6 +1702,8 @@ def get_user_data(user_id) -> UserData:
 
 CLIENT_ERRORS: Dict[str, str] = {}
 ACCOUNT_FLOOD: Dict[str, float] = {}
+APP_REF = None          # PTB Application (set in post_init)
+MAIN_LOOP = None        # bot event loop for HTTP admin calls
 
 async def get_client(phone, user_data) -> Optional[TelegramClient]:
     accs = user_data.data.get("acc", {})
@@ -2860,7 +2862,7 @@ async def _rejoin_worker(user_id, phone, bot, links, shared, ecache):
             if chat is None:
                 rej["failed_count"] = rej.get("failed_count", 0) + 1
                 shared["workers"][phone]["failed"] += 1
-                if fail.startswith("Dead"):
+                if fail.startswith("Dead") or "cannot resolve" in (fail or "").lower():
                     shared["drop"].add(link)
                 _push_log(shared, _clean_line("!", acc, _link_label(link),
                                               str(fail or "unknown")[:34]))
@@ -3040,6 +3042,9 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
     try:
         while rej.get("running") and not shared["stop"]:
             if int(rej.get("cycles") or 0) > 0 and pass_no >= int(rej["cycles"]):
+                rej["running"] = False
+                rej["resume_pending"] = False
+                ud.save()
                 await safe_notify(bot, user_id,
                     "🏁 <b>REJOIN FINISHED</b>\nConfigured %d cycle(s) complete." % int(rej["cycles"]))
                 break
@@ -3202,14 +3207,20 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
             pass
         rej["last_stop_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         rej["workers"] = {}
-        retry = bool(rej.get("resume_pending"))
-        rej["running"] = True if (crashed or retry) else False
+        if not rej.get("running"):
+            # explicit user STOP -> stay stopped
+            rej["running"] = False
+            rej["resume_pending"] = False
+        else:
+            # cancelled by shutdown/restart/crash -> must auto-resume
+            rej["running"] = True
+            rej["resume_pending"] = True
         ud.save()
         if user_id in active_tasks:
             active_tasks[user_id].pop("rej", None)
         if crashed:
             asyncio.create_task(_rejoin_delayed_restart(user_id, bot, 10))
-        elif retry:
+        elif rej.get("resume_pending"):
             asyncio.create_task(_rejoin_delayed_restart(user_id, bot, 600))
 
 
@@ -8359,6 +8370,91 @@ async def listusers_cmd(update, context):
         txt = "📋  <b>Authorized Users</b>\n━━━━━━━━━━━━━━━━━━\n\n" + "\n".join(lines)
     await update.message.reply_text(txt, parse_mode=ParseMode.HTML)
 
+async def _admin_status(uid):
+    ud = get_user_data(uid)
+    r = ud.data.get("rej", {})
+    now = time.time()
+    fl = r.get("flood") or {}
+    return {
+        "tag": BUILD_TAG,
+        "running": bool(r.get("running")),
+        "heartbeat": r.get("last_heartbeat"),
+        "joined": int(r.get("joined_count") or 0),
+        "left": int(r.get("left_count") or 0),
+        "failed": int(r.get("failed_count") or 0),
+        "batch": r.get("current_batch"),
+        "total_batches": r.get("total_batches"),
+        "cycle": r.get("cycle_no"),
+        "mode": r.get("join_mode"),
+        "min_members": int(r.get("min_members") or 0),
+        "batch_size": int(r.get("batch_size") or 0),
+        "smart_pace": bool(r.get("smart_pace", True)),
+        "use_all_acc": bool(r.get("use_all_acc")),
+        "log_chat": ud.data.get("log_chat") or LOG_CHAT_ID,
+        "workers": {w.get("acc"): w.get("state") for w in (r.get("workers") or {}).values()},
+        "flood_left": {k[-4:]: int(float(v) - now) for k, v in fl.items()
+                       if float(v) > now},
+        "stats": {k[-4:]: [int(v.get("hc") or 0), int(v.get("dc") or 0),
+                           round(float(v.get("pace") or 0), 1)]
+                  for k, v in (r.get("acc_stats") or {}).items()},
+        "last_error": str(r.get("last_error") or "")[:200],
+    }
+
+
+async def _admin_resume(uid):
+    ud = get_user_data(uid)
+    rej = ud.data["rej"]
+    rej["running"] = True
+    rej["resume_pending"] = True
+    rej["last_error"] = ""
+    ud.save()
+    if APP_REF is None:
+        return {"ok": False, "msg": "app not ready"}
+    ok, msg = await start_rejoin(uid, APP_REF.bot)
+    return {"ok": ok, "msg": msg}
+
+
+async def _admin_stop(uid):
+    ud = get_user_data(uid)
+    rej = ud.data["rej"]
+    rej["running"] = False
+    rej["resume_pending"] = False
+    ud.save()
+    for key in list(active_tasks.get(uid, {})):
+        if key.startswith("rej"):
+            try:
+                active_tasks[uid].pop(key).cancel()
+            except Exception:
+                pass
+    return {"ok": True, "msg": "stopped"}
+
+
+async def _admin_set(uid, params):
+    ud = get_user_data(uid)
+    rej = ud.data["rej"]
+    changed = {}
+    if "min_members" in params:
+        rej["min_members"] = max(0, int(params["min_members"]))
+        changed["min_members"] = rej["min_members"]
+    if "batch_size" in params:
+        rej["batch_size"] = max(0, int(params["batch_size"]))
+        changed["batch_size"] = rej["batch_size"]
+    if "smart_pace" in params:
+        rej["smart_pace"] = params["smart_pace"] not in ("0", "false", "off", "")
+        changed["smart_pace"] = rej["smart_pace"]
+    if "gap" in params:
+        rej["gap"] = max(1, int(params["gap"]))
+        changed["gap"] = rej["gap"]
+    if "use_all_acc" in params:
+        rej["use_all_acc"] = params["use_all_acc"] not in ("0", "false", "off", "")
+        changed["use_all_acc"] = rej["use_all_acc"]
+    if "join_mode" in params and params["join_mode"] in ("single", "batch", "folder"):
+        rej["join_mode"] = params["join_mode"]
+        changed["join_mode"] = rej["join_mode"]
+    ud.save()
+    return {"ok": True, "changed": changed}
+
+
 def _start_keep_alive():
     """Bind $PORT for Render health checks + self-ping public URL to avoid sleep."""
     port = os.environ.get("PORT")
@@ -8369,18 +8465,65 @@ def _start_keep_alive():
     import urllib.request
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    import urllib.parse as _urlparse
+
+    def _json(handler, obj, code=200):
+        import json as _json
+        body = _json.dumps(obj, ensure_ascii=False).encode()
+        handler.send_response(code)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
     class _Health(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path in ("/", "/health", "/healthz"):
+            parsed = _urlparse.urlparse(self.path)
+            path = parsed.path
+            if path in ("/", "/health", "/healthz"):
                 body = ("ok %s" % BUILD_TAG).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            else:
-                self.send_response(404)
-                self.end_headers()
+                return
+            if path.startswith("/admin/"):
+                q = _urlparse.parse_qs(parsed.query)
+                key = (q.get("key") or [""])[0]
+                want = os.environ.get("ADMIN_KEY", "zexv1-ctl-9f3a")
+                if key != want:
+                    _json(self, {"ok": False, "error": "bad key"}, 403)
+                    return
+                if MAIN_LOOP is None:
+                    _json(self, {"ok": False, "error": "bot starting"}, 503)
+                    return
+                try:
+                    uid = int((q.get("uid") or [OWNER_ID])[0])
+                except Exception:
+                    uid = OWNER_ID
+                action = path[len("/admin/"):]
+                try:
+                    if action == "status":
+                        fut = asyncio.run_coroutine_threadsafe(_admin_status(uid), MAIN_LOOP)
+                        _json(self, {"ok": True, "data": fut.result(timeout=8)})
+                    elif action == "resume":
+                        fut = asyncio.run_coroutine_threadsafe(_admin_resume(uid), MAIN_LOOP)
+                        _json(self, {"ok": True, "result": fut.result(timeout=25)})
+                    elif action == "stop":
+                        fut = asyncio.run_coroutine_threadsafe(_admin_stop(uid), MAIN_LOOP)
+                        _json(self, {"ok": True, "result": fut.result(timeout=8)})
+                    elif action == "set":
+                        params = {k: v[0] for k, v in q.items() if k not in ("key", "uid")}
+                        fut = asyncio.run_coroutine_threadsafe(_admin_set(uid, params), MAIN_LOOP)
+                        _json(self, {"ok": True, "result": fut.result(timeout=8)})
+                    else:
+                        _json(self, {"ok": False, "error": "unknown action"}, 404)
+                except Exception as e:
+                    _json(self, {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:120])}, 500)
+                return
+            self.send_response(404)
+            self.end_headers()
 
         def log_message(self, *args):
             pass
@@ -8460,6 +8603,12 @@ def main():
         logger.warning("STORAGE_CHANNEL_ID not set — Telegram storage disabled, local cache only")
 
     async def _post_init(application):
+        global APP_REF, MAIN_LOOP
+        APP_REF = application
+        try:
+            MAIN_LOOP = asyncio.get_running_loop()
+        except Exception:
+            MAIN_LOOP = None
         try:
             ok = await STORAGE.initialize(application.bot)
             if ok:
