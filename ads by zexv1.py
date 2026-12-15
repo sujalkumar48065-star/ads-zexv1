@@ -144,7 +144,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v7.4-AUTORESUME"
+BUILD_TAG = "v7.5-FASTDAY"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -2571,6 +2571,7 @@ def _acc_stats(rej, phone):
     if st.get("day") != dk:
         st["day"] = dk
         st["dc"] = 0
+        st["pace"] = 12.0        # fresh day = fresh Telegram budget, start fast
     if not st.get("pace"):
         st["pace"] = 12.0
     return st
