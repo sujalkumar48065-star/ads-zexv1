@@ -144,7 +144,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v7.6-VISIBLE"
+BUILD_TAG = "v7.8-STABLE"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -2684,10 +2684,12 @@ async def _rejoin_heartbeat(ud, shared, bot, user_id):
                 rec["pending"] = ""
                 rec["last"] = now_n
                 await safe_notify(bot, user_id, payload)
-        try:
-            ud.save()
-        except Exception:
-            pass
+        shared["hb_tick"] = int(shared.get("hb_tick") or 0) + 1
+        if shared["hb_tick"] % 6 == 1:
+            try:
+                ud.save()
+            except Exception:
+                pass
         try:
             now_r = time.time()
             if (not shared.get("workers")
@@ -3062,17 +3064,21 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
     batches = _rejoin_batches(links, batch_size)
     for _b in batches:
         random.shuffle(_b)
+    _from_batch = max(0, min(int(rej.get("_resume_from") or 0), max(0, len(batches) - 1)))
+    _from_pass = max(1, int(rej.get("_resume_pass") or 1))
     rej["total_batches"] = len(batches)
-    rej["current_batch"] = 0
-    rej["cycle_no"] = 0
+    if _from_batch == 0:
+        rej["current_batch"] = 0
+        rej["cycle_no"] = 0
     ecache = {}
     shared = {"stop": False, "dead": set(), "drop": set(), "workers": {},
               "notify": {}, "rest": {}, "logbuf": [], "log_sent": 0.0,
               "rest_notice": 0.0}
     hb = asyncio.create_task(_rejoin_heartbeat(ud, shared, bot, user_id))
     worker_tasks = []
-    pass_no = 0
+    pass_no = max(0, _from_pass - 1)
     rotation = int(rej.get("rotation") or 0)
+    _first_pass = True
     crashed = False
     try:
         while rej.get("running") and not shared["stop"]:
@@ -3088,6 +3094,8 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
             rej["cycle_started_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             ud.save()
             for bi, batch in enumerate(batches):
+                if _first_pass and bi < _from_batch:
+                    continue
                 if not rej.get("running") or shared["stop"]:
                     break
                 rej["current_batch"] = bi + 1
@@ -3206,6 +3214,7 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
                        rej.get("left_count", 0), rej.get("failed_count", 0),
                        rej.get("joined_count", 0), rej.get("left_count", 0),
                        rej.get("failed_count", 0)))
+            _first_pass = False
             rotation = (rotation + 1) % max(len(phones), 1)
             rej["rotation"] = rotation
             ud.save()
@@ -3332,6 +3341,13 @@ async def start_rejoin(user_id, bot, phones=None, groups_override=None):
         return False, "No active group links"
     use_all = bool(rej.get("use_all_acc")) and len(accs) > 1
     phones = accs if use_all else accs[:1]
+    _resuming = bool(rej.get("resume_pending")) or bool(rej.get("running"))
+    if _resuming and int(rej.get("current_batch") or 0) > 0:
+        rej["_resume_from"] = max(0, int(rej.get("current_batch") or 1) - 1)
+        rej["_resume_pass"] = max(1, int(rej.get("cycle_no") or 1))
+    else:
+        rej["_resume_from"] = 0
+        rej["_resume_pass"] = 1
     rej["running"] = True
     rej["last_error"] = ""
     ud.save()
@@ -6282,6 +6298,20 @@ async def button_handler(update, context):
                     "HEARTBEAT   %s" % (r.get("last_heartbeat") or "—"),
                 ]) + warn
             )
+            _now = time.time()
+            _rows = []
+            for _ph in (ud.data.get("acc") or {}):
+                _st = (r.get("acc_stats") or {}).get(_ph) or {}
+                _w = (r.get("workers") or {}).get(_ph) or {}
+                _rest = int(_acc_block_until(r, _ph) - _now)
+                _rows.append("%s %-9s H:%-3d D:%-3d %-3ss %s" % (
+                    ("…%s" % _ph[-4:]) if len(_ph) >= 4 else _ph,
+                    str(_w.get("state") or "idle")[:9],
+                    int(_st.get("hc") or 0), int(_st.get("dc") or 0),
+                    int(float(_st.get("pace") or 12)),
+                    ("rest " + _fmt_eta(_rest)) if _rest > 0 else "ready"))
+            if _rows:
+                txt += "\n\n👥 <b>ACCOUNTS</b>\n" + ui_pre(_rows)
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("🔄  Refresh", callback_data="rej_stats"),
@@ -8494,6 +8524,14 @@ async def _admin_set(uid, params):
     if "join_per_day" in params:
         rej["join_per_day"] = max(1, int(params["join_per_day"]))
         changed["join_per_day"] = rej["join_per_day"]
+    if "pace" in params:
+        try:
+            _p = max(8.0, min(120.0, float(params["pace"])))
+        except Exception:
+            _p = 12.0
+        for _st in (rej.get("acc_stats") or {}).values():
+            _st["pace"] = _p
+        changed["pace"] = _p
     if "join_mode" in params and params["join_mode"] in ("single", "batch", "folder"):
         rej["join_mode"] = params["join_mode"]
         changed["join_mode"] = rej["join_mode"]
