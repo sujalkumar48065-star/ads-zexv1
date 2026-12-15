@@ -1,0 +1,15 @@
+[
+  {
+    "id": -1001234567890,
+    "invites": [
+      "https://t.me/+aaaa",
+      "https://t.me/+bbbb"
+    ]
+  },
+  {
+    "id": -1001234567891,
+    "invites": [
+      "https://t.me/+cccc"
+    ]
+  }
+]

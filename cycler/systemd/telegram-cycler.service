@@ -1,0 +1,26 @@
+# file: systemd/telegram-cycler.service
+[Unit]
+# Start only after the network stack is usable.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Project root containing config.json, sessions.json and the venv.
+WorkingDirectory=/opt/telegram-cycler
+# Use the venv interpreter, not the system Python.
+ExecStart=/opt/telegram-cycler/venv/bin/python ghost_cycler.py
+# Restart forever; state.json makes the restart safe.
+Restart=always
+RestartSec=10
+# Unbuffered logs for the dashboard and journal.
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/var/log/telegram-cycler.log
+StandardError=append:/var/log/telegram-cycler.log
+# Create this user first:
+#   useradd --system --home /opt/telegram-cycler --shell /usr/sbin/nologin cycler
+User=cycler
+Group=cycler
+
+[Install]
+WantedBy=multi-user.target
