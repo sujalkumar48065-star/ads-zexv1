@@ -144,7 +144,7 @@ load_api_config()
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
-BUILD_TAG = "v7.5-FASTDAY"
+BUILD_TAG = "v7.6-VISIBLE"
 BUILD_DATE = "2026-12-12"
 
 def task_alive(user_id, key):
@@ -1036,7 +1036,16 @@ async def notify_progress(bot, user_id, text):
                        or LOG_CHAT_ID or 0)
     except Exception:
         log_chat = 0
-    for t in (user_id, OWNER_ID, log_chat):
+    important = any(k in text for k in (
+        "BATCH", "FINISHED", "HALTED", "CONNECT FAILED", "COOLDOWN",
+        "PEERFLOOD", "ENGINE", "STARTED", "STOPPED", "WATCHDOG", "SCAN",
+        "LOG CHANNEL", "REJOIN", "RESTING", "TEST OK"))
+    order = []
+    if log_chat:
+        order.append(log_chat)
+    if important or not log_chat:
+        order.extend([user_id, OWNER_ID])
+    for t in order:
         if t and t not in targets:
             targets.append(t)
     for t in targets:
@@ -2679,6 +2688,31 @@ async def _rejoin_heartbeat(ud, shared, bot, user_id):
             ud.save()
         except Exception:
             pass
+        try:
+            now_r = time.time()
+            if (not shared.get("workers")
+                    and now_r - float(shared.get("rest_tick") or 0) > 600):
+                _left = []
+                for _p in (ud.data.get("acc") or {}):
+                    _u = _acc_block_until(rej, _p)
+                    if _u > now_r:
+                        _left.append(_u - now_r)
+                if _left:
+                    shared["rest_tick"] = now_r
+                    _wait = int(min(_left))
+                    _at = datetime.utcfromtimestamp(now_r + _wait).strftime("%H:%M UTC")
+                    _lc = int(ud.data.get("log_chat")
+                              or (ud.data.get("rej") or {}).get("log_chat")
+                              or LOG_CHAT_ID or 0)
+                    if _lc:
+                        await send_guarded(bot, _lc,
+                            "😴 <b>ACCOUNTS RESTING</b>\n"
+                            "Next join attempt <b>%s</b> (%s me).\n"
+                            "Telegram cooldown — engine zinda hai, data safe."
+                            % (_at, _fmt_eta(_wait)),
+                            parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
         await asyncio.sleep(10)
 
 
@@ -3091,11 +3125,12 @@ async def rejoin_engine(user_id, bot, phones, groups_override=None):
                         wait = max(5.0, min(wait, 600.0))
                         if time.time() - float(shared.get("rest_notice") or 0) > 180:
                             shared["rest_notice"] = time.time()
+                            _at = datetime.utcfromtimestamp(time.time() + wait).strftime("%H:%M UTC")
                             await safe_notify(bot, user_id,
                                 "😴 <b>ACCOUNTS RESTING</b>\n"
                                 "Sabhi accounts Telegram cooldown pe hain.\n"
-                                "Next try <b>%s</b> me — data safe hai, engine zinda hai."
-                                % _fmt_eta(wait))
+                                "Next try <b>%s</b> (%s me) — engine zinda hai, data safe."
+                                % (_at, _fmt_eta(wait)))
                         await _flush_log(shared, bot, user_id, force=True)
                         await asyncio.sleep(wait)
                         continue
@@ -8395,6 +8430,10 @@ async def _admin_status(uid):
         "workers": {w.get("acc"): w.get("state") for w in (r.get("workers") or {}).values()},
         "flood_left": {k[-4:]: int(float(v) - now) for k, v in fl.items()
                        if float(v) > now},
+        "next_try_s": (max(0, int(min([float(v) - now for v in fl.values()
+                                      if float(v) > now] or [0])))),
+        "join_per_hour": int(r.get("join_per_hour") or 80),
+        "join_per_day": int(r.get("join_per_day") or 400),
         "stats": {k[-4:]: [int(v.get("hc") or 0), int(v.get("dc") or 0),
                            round(float(v.get("pace") or 0), 1)]
                   for k, v in (r.get("acc_stats") or {}).items()},
@@ -8449,6 +8488,12 @@ async def _admin_set(uid, params):
     if "use_all_acc" in params:
         rej["use_all_acc"] = params["use_all_acc"] not in ("0", "false", "off", "")
         changed["use_all_acc"] = rej["use_all_acc"]
+    if "join_per_hour" in params:
+        rej["join_per_hour"] = max(1, int(params["join_per_hour"]))
+        changed["join_per_hour"] = rej["join_per_hour"]
+    if "join_per_day" in params:
+        rej["join_per_day"] = max(1, int(params["join_per_day"]))
+        changed["join_per_day"] = rej["join_per_day"]
     if "join_mode" in params and params["join_mode"] in ("single", "batch", "folder"):
         rej["join_mode"] = params["join_mode"]
         changed["join_mode"] = rej["join_mode"]
