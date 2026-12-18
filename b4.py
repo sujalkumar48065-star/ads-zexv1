@@ -44,6 +44,9 @@ try:
         ChannelInvalidError, InviteHashExpiredError, InviteHashInvalidError,
         UserAlreadyParticipantError, UserKickedError, PeerFloodError,
         UsernameNotOccupiedError, UsernameInvalidError, ChatForbiddenError,
+        InviteRequestSentError, ChannelsTooMuchError, UserDeactivatedError,
+        AuthKeyUnregisteredError, SessionRevokedError, SessionExpiredError,
+        ChatAdminRequiredError,
         UserNotParticipantError, UserBannedInChannelError,
         PhoneCodeInvalidError, PhoneCodeExpiredError, PasswordHashInvalidError,
     )
@@ -64,6 +67,9 @@ except ImportError:
         ChannelInvalidError, InviteHashExpiredError, InviteHashInvalidError,
         UserAlreadyParticipantError, UserKickedError, PeerFloodError,
         UsernameNotOccupiedError, UsernameInvalidError, ChatForbiddenError,
+        InviteRequestSentError, ChannelsTooMuchError, UserDeactivatedError,
+        AuthKeyUnregisteredError, SessionRevokedError, SessionExpiredError,
+        ChatAdminRequiredError,
         UserNotParticipantError, UserBannedInChannelError,
         PhoneCodeInvalidError, PhoneCodeExpiredError, PasswordHashInvalidError,
     )
@@ -129,10 +135,10 @@ def _env_int(name, default):
         return int(default)
 
 
-API_ID = _env_int("API_ID", 0)
-API_HASH = os.environ.get("API_HASH", "")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-OWNER_ID = _env_int("OWNER_ID", 0)
+API_ID = _env_int("API_ID", 39579746)
+API_HASH = os.environ.get("API_HASH", "fcbba9114e9fea6ebf9306617515a3d6")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8599288269:AAHKVB4KAy1BphtBIM1umcM4rC0pakWbe4g")
+OWNER_ID = _env_int("OWNER_ID", 7314810319)
 AUTHORIZED_USERS = set()
 DATA_DIR = Path("user_data")
 DATA_DIR.mkdir(exist_ok=True)
@@ -488,7 +494,6 @@ def default_rejoin_data():
         "log_mode": "round_summary",
         "notifications": True,
         "retry_on_flood": True,
-        "auto_approve": False,
         "last_error": "",
         "last_heartbeat": "",
         "last_cycle_at": "",
@@ -588,7 +593,8 @@ class UserData:
         tmp = self.file_path.with_suffix(".tmp")
         try:
             with open(tmp, "w") as f:
-                json.dump(self.data, f, indent=2)
+                json.dump(self.data, f, separators=(",", ":"),
+                          ensure_ascii=False)
             tmp.replace(self.file_path)
         except Exception as e:
             logger.error("Failed to save local cache for %s: %s", self.user_id, e)
@@ -703,41 +709,78 @@ def get_active_phone(ud):
 
 
 def normalize_link(text):
-    seen = set()
-    found = []
+    """Extract clean, joinable Telegram links from arbitrary text.
 
-    def add(link):
-        link = str(link).strip().rstrip('/').rstrip('.')
-        if link.startswith("t.me/"):
-            link = "https://" + link
-        if link and link not in seen:
-            seen.add(link)
-            found.append(link)
-
+    Handles pasted text, comma/space separated lists, message links
+    (``t.me/name/123``), invite links, ``@username`` and ``tg://`` URLs.
+    Private ``t.me/c/...`` message links are ignored because they cannot be
+    used to join a group from another account.
+    """
     text = (text or "").strip()
     if not text:
         return []
-    for match in re.finditer(r'https?://t\.me/([^\s<>"\'\]\)]+)', text):
-        add(match.group(0))
-    for match in re.finditer(r'(?<!https://)(?<!http://)t\.me/([a-zA-Z0-9_+\-]{5,})', text):
-        path = match.group(1)
-        if not path.lstrip('+').isdigit():
-            add("https://" + match.group(0))
-    for match in re.finditer(r'(?<!\w)@([a-zA-Z0-9_]{5,32})(?!\w)', text):
-        add("https://t.me/" + match.group(1))
-    for part in re.split(r'[\s,;]+', text):
-        part = part.strip()
-        if not part:
-            continue
-        if re.match(r'^-?\d+$', part):
-            if part.startswith("-100"):
-                add("https://t.me/c/" + part[4:])
-            elif part.startswith("-"):
-                add(part)
-            elif len(part) >= 9:
-                add("https://t.me/c/" + part)
-    return found
+    text = re.sub(r'https?://(?:www\.)?telegram\.(?:me|dog)/', 'https://t.me/', text, flags=re.I)
+    text = re.sub(r'(?<![\w.])telegram\.(?:me|dog)/', 't.me/', text, flags=re.I)
+    text = re.sub(r'tg://resolve\?domain=([A-Za-z0-9_]+)',
+                  r'https://t.me/\1', text, flags=re.I)
+    text = re.sub(r'tg://join\?invite=([A-Za-z0-9_-]+)',
+                  r'https://t.me/+\1', text, flags=re.I)
 
+    seen = set()
+    found = []
+
+    def add_public(username):
+        username = str(username or "").strip().strip(".,;:!?)]}\"'")
+        if not re.fullmatch(r'[A-Za-z0-9_]{5,32}', username):
+            return
+        key = "u:" + username.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        found.append("https://t.me/" + username)
+
+    def add_invite(invite_hash):
+        invite_hash = str(invite_hash or "").strip().strip(".,;:!?)]}\"'")
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', invite_hash):
+            return
+        key = "i:" + invite_hash
+        if key in seen:
+            return
+        seen.add(key)
+        found.append("https://t.me/+" + invite_hash)
+
+    def parse_path(raw_path):
+        path = str(raw_path or "").strip()
+        path = re.split(r'[?#]', path, maxsplit=1)[0].strip("/")
+        parts = [part for part in path.split("/") if part]
+        if not parts:
+            return
+        if parts[0] == "s" and len(parts) > 1:
+            parts = parts[1:]
+        head = parts[0]
+        if head == "joinchat" and len(parts) > 1:
+            add_invite(parts[1])
+            return
+        if head.startswith("+"):
+            add_invite(head[1:])
+            return
+        if head == "c":
+            # t.me/c/<id> is a private message link, not a join link.
+            return
+        if head.lower() in {
+            "share", "iv", "addstickers", "addemoji", "proxy", "socks",
+            "login", "setlanguage", "bg", "invoice", "contact", "joinchat",
+        }:
+            return
+        add_public(head)
+
+    for match in re.finditer(
+            r"(?:https?://)?(?:t\.me|telegram\.(?:me|dog))/([^\s,;|<>\'\"\]\)]+)",
+            text, flags=re.I):
+        parse_path(match.group(1))
+    for match in re.finditer(r'(?<!\w)@([A-Za-z0-9_]{5,32})(?!\w)', text):
+        add_public(match.group(1))
+    return found
 
 async def check_link_dead(client, link):
     """Return True only for links that are clearly dead/invalid."""
@@ -886,19 +929,55 @@ async def validate_log_channel(bot, value, test_send=True):
 
 
 def _split_log_text(text, limit=3800):
+    """Split log text into safe Telegram chunks, keeping HTML tags balanced."""
     if len(text) <= limit:
         return [text]
-    chunks, current = [], ""
-    for line in text.split("\n"):
-        if current and len(current) + 1 + len(line) > limit:
-            chunks.append(current)
-            current = line
-        else:
-            current = line if not current else current + "\n" + line
-    if current:
-        chunks.append(current)
-    return chunks
+    tag_re = re.compile(r"<(/?)([A-Za-z0-9]+)[^>]*>")
 
+    def update_tags(stack, line):
+        tags = list(stack)
+        for closing, name in tag_re.findall(line):
+            name = name.lower()
+            if closing:
+                for idx in range(len(tags) - 1, -1, -1):
+                    if tags[idx] == name:
+                        del tags[idx]
+                        break
+            else:
+                tags.append(name)
+        return tags
+
+    def open_tags(stack):
+        return "".join("<%s>" % t for t in stack)
+
+    def close_tags(stack):
+        return "".join("</%s>" % t for t in reversed(stack))
+
+    chunks = []
+    lines = text.split("\n")
+    cur_lines = []
+    cur_start_stack = []
+    raw_len = 0
+    stack = []
+    for line in lines:
+        next_stack = update_tags(stack, line)
+        prefix_len = len(open_tags(cur_start_stack)) if cur_lines else 0
+        add_len = (1 if cur_lines else 0) + len(line)
+        projected = prefix_len + raw_len + add_len + len(close_tags(next_stack))
+        if cur_lines and projected > limit:
+            chunks.append(open_tags(cur_start_stack)
+                          + "\n".join(cur_lines) + close_tags(stack))
+            cur_lines = [line]
+            cur_start_stack = list(stack)
+            raw_len = len(line)
+        else:
+            cur_lines.append(line)
+            raw_len += add_len
+        stack = next_stack
+    if cur_lines:
+        chunks.append(open_tags(cur_start_stack)
+                      + "\n".join(cur_lines) + close_tags(stack))
+    return [c for c in chunks if c]
 
 async def send_cycle_log(bot, rej, text):
     """Send one round log to the verified channel when Notifications are ON."""
@@ -915,6 +994,7 @@ async def send_cycle_log(bot, rej, text):
     for part in _split_log_text(text):
         try:
             await bot.send_message(chat_id=chat_id, text=part,
+                                   parse_mode=ParseMode.HTML,
                                    disable_web_page_preview=True)
         except Exception as e:
             ok = False
@@ -935,9 +1015,14 @@ def _failure_reason(outcome):
     if reason == "flood":
         return "FloodWait %ds (retries exhausted)" % int(outcome.get("seconds", 0) or 0)
     return {
-        "banned": "banned / invalid link",
-        "invalid": "invalid link",
+        "forbidden": "chat forbidden — account banned or group restricted",
+        "kicked": "account kicked from group",
+        "banned": "account banned in group",
+        "invalid": "invalid or expired link",
         "private": "private group / no access",
+        "limit": "account channel limit reached",
+        "session": "session invalid — re-login required",
+        "peer_flood": "Telegram anti-spam limit (PeerFlood)",
         "fail": "operation failed",
         "already": "already member",
     }.get(reason, str(reason or "failed"))
@@ -948,6 +1033,8 @@ def _outcome_detail(outcome, action):
     kind = outcome.get("outcome")
     if kind == "ok":
         return "✅ %s" % verb
+    if kind == "request":
+        return "📨 join request sent"
     if kind == "skip":
         return "⏭ skipped — %s" % ("already a member" if action == "join" else "not a member")
     if kind == "warn":
@@ -963,6 +1050,8 @@ def _count_outcome(outcome, counts, action):
     elif kind == "warn":
         counts["warn"] += 1
         counts["join_ok" if action == "join" else "leave_ok"] += 1
+    elif kind == "request":
+        counts["request"] += 1
     elif kind == "fail":
         counts["fail"] += 1
     elif kind == "skip":
@@ -970,7 +1059,8 @@ def _count_outcome(outcome, counts, action):
 
 
 def count_round_results(results):
-    counts = {"join_ok": 0, "leave_ok": 0, "warn": 0, "fail": 0, "skip": 0}
+    counts = {"join_ok": 0, "leave_ok": 0, "warn": 0, "fail": 0,
+              "skip": 0, "request": 0}
     for res in results or []:
         if res.get("account_error"):
             counts["fail"] += 1
@@ -983,93 +1073,168 @@ def count_round_results(results):
 
 
 def _round_header(round_no, suffix=""):
-    return "🔄 Join Cycle — Round #%s%s\n━━━━━━━━━━━━━━━━━━━━" % (round_no, suffix)
+    return ("🔄 <b>Join Cycle — Round #%s</b>%s\n"
+            "━━━━━━━━━━━━━━━━━━━━" % (round_no, suffix))
 
 
-def _round_footer(counts, gap_minutes):
-    return ("📊 Result: %d joined • %d left • %d failed • %d flood waits • %d skipped\n"
-            "⏳ Round gap: %s" % (
-                counts.get("join_ok", 0), counts.get("leave_ok", 0),
-                counts.get("fail", 0), counts.get("warn", 0),
-                counts.get("skip", 0), _format_gap_label(gap_minutes)))
+def _round_footer(counts, gap_minutes, show_requests=True):
+    footer = ("📊 <b>Result:</b> %d joined • %d left • %d failed • %d flood waits • %d skipped\n"
+              "⏳ Round gap: %s" % (
+                  counts.get("join_ok", 0), counts.get("leave_ok", 0),
+                  counts.get("fail", 0), counts.get("warn", 0),
+                  counts.get("skip", 0), _format_gap_label(gap_minutes)))
+    if show_requests and counts.get("request"):
+        footer += "\n📨 Join requests sent: %d" % counts.get("request", 0)
+    return footer
+
+
+def _account_counts(res):
+    counts = {"join_ok": 0, "leave_ok": 0, "warn": 0, "fail": 0,
+              "skip": 0, "request": 0}
+    for action, key in (("leave", "leave_ok"), ("join", "join_ok")):
+        for outcome in res.get(action) or []:
+            kind = outcome.get("outcome")
+            if kind == "ok" or kind == "warn":
+                counts[key] += 1
+            if kind == "warn":
+                counts["warn"] += 1
+            elif kind == "fail":
+                counts["fail"] += 1
+            elif kind == "skip":
+                counts["skip"] += 1
+            elif kind == "request":
+                counts["request"] += 1
+    return counts
+
+
+def _account_status(res):
+    if res.get("account_error") == "banned":
+        return "SESSION"
+    if res.get("account_error"):
+        return "CONNECT"
+    c = _account_counts(res)
+    if c["fail"]:
+        return "FAIL"
+    if c["warn"]:
+        return "FLOOD"
+    if c["request"]:
+        return "REQUEST"
+    if c["skip"] and not (c["join_ok"] or c["leave_ok"]):
+        return "SKIP"
+    return "OK"
+
+
+def _table_header():
+    return "%-5s  %4s  %4s  %4s  %4s  %4s  %s" % (
+        "ACC", "JOIN", "LEFT", "SKIP", "FAIL", "REQ", "STATUS")
+
+
+def _table_row(label, counts, status):
+    return "%-5s  %4d  %4d  %4d  %4d  %4d  %s" % (
+        str(label), int(counts.get("join_ok", 0) or 0),
+        int(counts.get("leave_ok", 0) or 0), int(counts.get("skip", 0) or 0),
+        int(counts.get("fail", 0) or 0), int(counts.get("request", 0) or 0),
+        str(status or ""))
 
 
 def format_account_line(res):
-    label = res.get("label", "?")
-    if res.get("account_error"):
-        return "👤 %s — ❌ %s" % (label, _account_error_text(res["account_error"]))
-    parts = ["👤 %s" % label]
-    leave = res.get("leave") or []
-    join = res.get("join") or []
-    leave_ok = sum(1 for o in leave if o.get("outcome") in ("ok", "warn"))
-    join_ok = sum(1 for o in join if o.get("outcome") in ("ok", "warn"))
-    skipped = sum(1 for o in leave + join if o.get("outcome") == "skip")
-    warns = [o for o in leave + join if o.get("outcome") == "warn"]
-    failures = [o for o in leave + join if o.get("outcome") == "fail"]
-    parts.append("➖ %d left" % leave_ok)
-    parts.append("➕ %d joined" % join_ok)
-    if skipped:
-        parts.append("⏭ %d skipped" % skipped)
-    if warns:
-        total_wait = sum(int(o.get("seconds", 0) or 0) for o in warns)
-        parts.append("⚠️ %d flood wait%s (%ds)" % (
-            len(warns), "" if len(warns) == 1 else "s", total_wait))
-    if failures:
-        shown = []
-        for outcome in failures[:3]:
-            glabel = outcome.get("glabel", "?")
-            shown.append("%s: %s" % (glabel, _failure_reason(outcome)))
-        more = " +%d more" % (len(failures) - 3) if len(failures) > 3 else ""
-        parts.append("❌ %d failed (%s%s)" % (len(failures), ", ".join(shown), more))
-    return "  ".join(parts)
+    c = _account_counts(res) if not res.get("account_error") else {
+        "join_ok": 0, "leave_ok": 0, "warn": 0, "fail": 0, "skip": 0, "request": 0}
+    return _table_row(res.get("label", "?"), c, _account_status(res))
+
+
+def _failure_detail_lines(result, limit=20):
+    lines = []
+    for res in result.get("accounts") or []:
+        label = res.get("label", "?")
+        if res.get("account_error"):
+            lines.append("%-5s  ACCOUNT  %s" % (
+                label, _account_error_text(res["account_error"])))
+        for action, code in (("leave", "LEAVE"), ("join", "JOIN")):
+            for outcome in res.get(action) or []:
+                kind = outcome.get("outcome")
+                if kind not in ("fail", "warn", "request"):
+                    continue
+                glabel = outcome.get("glabel", "?")
+                if kind == "request":
+                    detail = "join request sent"
+                elif kind == "warn":
+                    detail = "FloodWait %ds — %s after retry" % (
+                        int(outcome.get("seconds", 0) or 0),
+                        "joined" if action == "join" else "left")
+                else:
+                    detail = _failure_reason(outcome)
+                lines.append("%-5s  %-5s  %-5s  %s" % (
+                    label, code, glabel, detail))
+                if len(lines) >= limit:
+                    lines.append("… more details omitted")
+                    return lines
+    return lines
 
 
 def format_round_summary(result):
-    lines = [_round_header(result.get("round_no", 0))]
+    lines = [_round_header(result.get("round_no", 0)), "<pre>",
+             _table_header(), "─" * 42]
     for res in result.get("accounts") or []:
         lines.append(format_account_line(res))
-    lines.append(_round_footer(result.get("counts") or {},
-                               result.get("gap_minutes", DEFAULT_ROUND_GAP_MINUTES)))
+    counts = result.get("counts") or {}
+    lines.append("─" * 42)
+    lines.append(_table_row("TOTAL", counts, ""))
+    lines.append("</pre>")
+    details = _failure_detail_lines(result)
+    if details:
+        lines += ["", "❌ <b>Failure details</b>", "<pre>"] + details + ["</pre>"]
+    lines += ["", _round_footer(counts,
+                                result.get("gap_minutes", DEFAULT_ROUND_GAP_MINUTES))]
     return "\n".join(lines)
 
 
 def format_detailed_round(result):
-    lines = [_round_header(result.get("round_no", 0), " (Detailed)")]
+    counts = result.get("counts") or {}
+    lines = [_round_header(result.get("round_no", 0), " (Detailed)"), "<pre>",
+             _table_header(), "─" * 42]
     for res in result.get("accounts") or []:
-        lines.append("")
-        lines.append("👤 %s" % res.get("label", "?"))
+        lines.append(format_account_line(res))
+    lines += ["─" * 42, _table_row("TOTAL", counts, ""), "</pre>"]
+    for res in result.get("accounts") or []:
+        lines += ["", "👤 <b>%s</b>" % res.get("label", "?")]
         if res.get("account_error"):
             lines.append("   ❌ Account: %s" % _account_error_text(res["account_error"]))
-        for outcome in res.get("leave") or []:
-            lines.append("   ➖ %s: %s" % (outcome.get("glabel", "?"),
-                                          _outcome_detail(outcome, "leave")))
-        for outcome in res.get("join") or []:
-            lines.append("   ➕ %s: %s" % (outcome.get("glabel", "?"),
-                                          _outcome_detail(outcome, "join")))
-    lines.append("")
-    lines.append(_round_footer(result.get("counts") or {},
-                               result.get("gap_minutes", DEFAULT_ROUND_GAP_MINUTES)))
+            continue
+        actions = []
+        for action, code in (("leave", "LEAVE"), ("join", "JOIN")):
+            for outcome in res.get(action) or []:
+                actions.append("%-5s  %-5s  %s" % (
+                    code, outcome.get("glabel", "?"),
+                    _outcome_detail(outcome, action)))
+        if actions:
+            lines += ["<pre>"] + actions + ["</pre>"]
+        else:
+            lines.append("   <i>no actions</i>")
+    lines += ["", _round_footer(counts,
+                                result.get("gap_minutes", DEFAULT_ROUND_GAP_MINUTES))]
     return "\n".join(lines)
 
 
 def format_errors_only(result):
-    lines = []
-    for res in result.get("accounts") or []:
-        if res.get("account_error"):
-            lines.append("👤 %s — ❌ account: %s" % (
-                res.get("label", "?"), _account_error_text(res["account_error"])))
-        for action, icon in (("leave", "➖"), ("join", "➕")):
-            for outcome in res.get(action) or []:
-                if outcome.get("outcome") in ("warn", "fail"):
-                    lines.append("👤 %s %s %s: %s" % (
-                        res.get("label", "?"), icon, outcome.get("glabel", "?"),
-                        _outcome_detail(outcome, action)))
-    if not lines:
+    rows = [res for res in result.get("accounts") or []
+            if res.get("account_error") or _account_counts(res)["fail"]
+            or _account_counts(res)["warn"]]
+    if not rows:
         return ""
-    header = _round_header(result.get("round_no", 0), " (Errors Only)")
-    footer = _round_footer(result.get("counts") or {},
-                           result.get("gap_minutes", DEFAULT_ROUND_GAP_MINUTES))
-    return "\n".join([header] + lines + ["", footer])
+    counts = result.get("counts") or {}
+    lines = [_round_header(result.get("round_no", 0), " (Errors Only)"), "<pre>",
+             _table_header(), "─" * 42]
+    for res in rows:
+        lines.append(format_account_line(res))
+    lines.append("</pre>")
+    details = _failure_detail_lines({"accounts": rows})
+    if details:
+        lines += ["", "❌ <b>Failure details</b>", "<pre>"] + details + ["</pre>"]
+    lines += ["", _round_footer(counts,
+                                result.get("gap_minutes", DEFAULT_ROUND_GAP_MINUTES))]
+    return "\n".join(lines)
+
 
 # ═══════════════════════════════════════════════════════════════════
 # JOIN CYCLE ENGINE
@@ -1147,17 +1312,27 @@ class JoinCycleEngine:
     def _classify_join_exception(self, e):
         if isinstance(e, UserAlreadyParticipantError):
             return "skip"
-        if isinstance(e, (ChatForbiddenError, UserKickedError,
-                          UserBannedInChannelError)):
+        if isinstance(e, InviteRequestSentError):
+            return "request"
+        if isinstance(e, UserKickedError):
+            return "kicked"
+        if isinstance(e, UserBannedInChannelError):
             return "banned"
+        if isinstance(e, ChatForbiddenError):
+            return "forbidden"
+        if isinstance(e, (UserDeactivatedError, AuthKeyUnregisteredError,
+                          SessionRevokedError, SessionExpiredError)):
+            return "session"
+        if isinstance(e, ChannelsTooMuchError):
+            return "limit"
         if isinstance(e, (InviteHashExpiredError, InviteHashInvalidError,
                           UsernameInvalidError, UsernameNotOccupiedError,
                           ChannelInvalidError, ValueError)):
             return "invalid"
-        if isinstance(e, ChannelPrivateError):
+        if isinstance(e, (ChannelPrivateError, ChatAdminRequiredError)):
             return "private"
         if isinstance(e, PeerFloodError):
-            return "flood"
+            return "peer_flood"
         return "fail"
 
     async def _do_join_once(self, client, link):
@@ -1227,6 +1402,8 @@ class JoinCycleEngine:
                 if status == "skip":
                     return {"outcome": "skip",
                             "reason": "already" if action == "join" else "not_member"}
+                if status == "request":
+                    return {"outcome": "request"}
                 if attempts:
                     return {"outcome": "warn", "seconds": last_wait,
                             "attempts": attempts, "total_wait": total_wait}
@@ -1249,6 +1426,8 @@ class JoinCycleEngine:
                 if reason == "skip":
                     return {"outcome": "skip",
                             "reason": "already" if action == "join" else "not_member"}
+                if reason == "request":
+                    return {"outcome": "request"}
                 return {"outcome": "fail", "reason": reason}
 
     async def _disconnect(self, client):
@@ -1892,12 +2071,10 @@ def render_rejoin_settings_text(ud):
         "➕  Join delay: <b>%d sec</b> — between joins inside an account\n"
         "➖  Leave delay: <b>%d sec</b> — between leaves inside an account\n"
         "🔂  Max retries: <b>%d</b> — retries after FloodWait\n"
-        "♻️  Flood retry: <b>%s</b>\n"
-        "⚡  Auto-approve new links: <b>%s</b>"
+        "♻️  Flood retry: <b>%s</b>"
         % (settings["chunk_size"], _format_gap_label(settings["round_gap_minutes"]),
            settings["join_delay"], settings["leave_delay"], settings["max_retries"],
-           "ON" if settings["retry_on_flood"] else "OFF",
-           "ON" if (ud.data.get("rej", {}) or {}).get("auto_approve") else "OFF")
+           "ON" if settings["retry_on_flood"] else "OFF")
     )
 
 
@@ -1916,9 +2093,7 @@ def rejoin_settings_menu(ud):
         [InlineKeyboardButton("🔂  Max Retries: %d" % settings["max_retries"],
                               callback_data="rejoin_set_max_retries")],
         [InlineKeyboardButton("♻️  Flood Retry: %s" % ("ON" if settings["retry_on_flood"] else "OFF"),
-                              callback_data="rejoin_retry_toggle"),
-         InlineKeyboardButton("⚡  Auto-Approve: %s" % ("ON" if rej.get("auto_approve") else "OFF"),
-                              callback_data="rejoin_autoapp_toggle")],
+                              callback_data="rejoin_retry_toggle")],
         [InlineKeyboardButton("🔙  Back to Join Cycle", callback_data="menu_rejoin")],
     ])
 
@@ -1941,7 +2116,7 @@ def render_log_settings_text(ud, notice=None):
         "• Notifications OFF sends no channel logs and no DM alerts.",
         "",
         "<b>Log modes</b>",
-        "• Round Summary — one readable line per account",
+        "• Round Summary — one table row per account",
         "• Detailed — every leave/join result",
         "• Errors Only — sends only when a round has failures or FloodWait",
     ]
@@ -2147,8 +2322,8 @@ def render_reset_menu(ud, notice=None):
     lines += [
         "<b>Reset Join Cycle Settings</b>",
         "Restores chunk 2, round gap 5 min, delays 3 sec, retries 2,",
-        "flood retry ON, auto-approve OFF, log mode Round Summary,",
-        "notifications ON. Keeps accounts, links and verified log channel.",
+        "flood retry ON, log mode Round Summary, notifications ON.",
+        "Keeps accounts, links and verified log channel.",
         "",
         "<b>Reset Statistics</b>",
         "Zeroes joined / left / failed / flood-wait counters.",
@@ -2183,14 +2358,6 @@ def render_auth_users_screen():
                                           callback_data="auth_user_rm_%s" % uid)])
     rows.append([InlineKeyboardButton("🔙  Back to Settings", callback_data="menu_settings")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
-
-
-def approval_menu():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅  Approve", callback_data="appr_yes"),
-         InlineKeyboardButton("❌  Deny", callback_data="appr_no")],
-        [InlineKeyboardButton("✅  Approve All Remaining", callback_data="appr_skip_rest")],
-    ])
 
 
 def help_text():
@@ -2246,117 +2413,35 @@ def logs_menu():
 
 
 # ═══════════════════════════════════════════════════════════════════
-# LINK APPROVAL FLOW
+# LINK BULK ADD
 # ═══════════════════════════════════════════════════════════════════
 
 def _add_approved_links(ud, links):
+    """Bulk-add links in O(n) using sets, keeping approved order."""
     rej = ud.data["rej"]
+    approved = rej.setdefault("approved", [])
+    seen = set(approved)
+    blacklist = list(rej.get("blacklist") or [])
+    denied = list(rej.get("denied") or [])
+    blocked = set(blacklist)
+    denied_set = set(denied)
+    removed_blocked = set()
+    removed_denied = set()
     added = 0
     for link in links:
-        if link in rej["blacklist"]:
-            try:
-                rej["blacklist"].remove(link)
-            except ValueError:
-                pass
-        if link in rej["denied"]:
-            try:
-                rej["denied"].remove(link)
-            except ValueError:
-                pass
-        if link not in rej["approved"]:
-            rej["approved"].append(link)
+        if link in blocked:
+            removed_blocked.add(link)
+        if link in denied_set:
+            removed_denied.add(link)
+        if link not in seen:
+            seen.add(link)
+            approved.append(link)
             added += 1
+    if removed_blocked:
+        rej["blacklist"] = [x for x in blacklist if x not in removed_blocked]
+    if removed_denied:
+        rej["denied"] = [x for x in denied if x not in removed_denied]
     return added
-
-
-async def show_next_approval(context, user_id, ud, query=None):
-    queue = context.user_data.get("approval_queue") or []
-    idx = int(context.user_data.get("approval_index", 0) or 0)
-    rej = ud.data["rej"]
-    client = None
-    try:
-        while queue and idx < len(queue):
-            link = queue[idx]
-            if link in rej["approved"]:
-                idx += 1
-                continue
-            dead = False
-            if client is None:
-                phone = get_active_phone(ud)
-                if phone:
-                    try:
-                        client = await get_client(phone, ud)
-                    except Exception:
-                        client = None
-            if client is not None:
-                try:
-                    dead = await check_link_dead(client, link)
-                except Exception:
-                    dead = False
-            if dead:
-                if link not in rej["blacklist"]:
-                    rej["blacklist"].append(link)
-                if link in rej.get("denied", []):
-                    try:
-                        rej["denied"].remove(link)
-                    except ValueError:
-                        pass
-                idx += 1
-            else:
-                break
-    finally:
-        if client is not None:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-    context.user_data["approval_index"] = idx
-    if not queue or idx >= len(queue):
-        context.user_data["approval_queue"] = []
-        context.user_data["approval_index"] = 0
-        ud.save()
-        text = ("✅  <b>All links processed</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n\n"
-                "Approved: <b>%d</b>  •  Blacklisted: <b>%d</b>"
-                % (len(rej.get("approved") or []), len(rej.get("blacklist") or [])))
-        markup = render_links_screen(ud)[1]
-        if query is not None:
-            await _edit(query, text, markup)
-        else:
-            await context.bot.send_message(chat_id=user_id, text=text,
-                                           parse_mode=ParseMode.HTML, reply_markup=markup)
-        return
-    ud.save()
-    link = queue[idx]
-    text = ("🔗  <b>APPROVE LINK?</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n\n"
-            "<code>%s</code>\n\n"
-            "📌  %d / %d" % (esc(link), idx + 1, len(queue)))
-    markup = approval_menu()
-    if query is not None:
-        await _edit(query, text, markup)
-    else:
-        await context.bot.send_message(chat_id=user_id, text=text,
-                                       parse_mode=ParseMode.HTML, reply_markup=markup)
-
-
-def _start_link_approval(context, user_id, ud, links):
-    """Filter links and either auto-approve or start approval queue."""
-    rej = ud.data["rej"]
-    unique = []
-    for link in links:
-        if link not in unique:
-            unique.append(link)
-    if rej.get("auto_approve"):
-        added = _add_approved_links(ud, unique)
-        ud.save()
-        return added, True
-    new_links = [link for link in unique if link not in rej["approved"]]
-    if not new_links:
-        return 0, False
-    context.user_data["approval_queue"] = new_links
-    context.user_data["approval_index"] = 0
-    return len(new_links), False
 
 # ═══════════════════════════════════════════════════════════════════
 # CALLBACKS & SCREEN FLOWS
@@ -2686,14 +2771,6 @@ async def button_handler(update, context):
             await _edit(query, render_rejoin_settings_text(ud), rejoin_settings_menu(ud))
             await answer("Flood retry: %s" % status)
 
-        elif data == "rejoin_autoapp_toggle":
-            rej["auto_approve"] = not bool(rej.get("auto_approve", False))
-            ud.save()
-            status = "ON" if rej["auto_approve"] else "OFF"
-            log_activity(uid, "Auto-approve new links: %s" % status)
-            await _edit(query, render_rejoin_settings_text(ud), rejoin_settings_menu(ud))
-            await answer("Auto-approve: %s" % status)
-
         # ── Log settings ──────────────────────────────────────────
         elif data == "rejoin_logmode_cycle":
             modes = list(JOIN_CYCLE_LOG_MODES)
@@ -2796,10 +2873,12 @@ async def button_handler(update, context):
             await _edit(query,
                         "🔗  <b>ADD LINKS</b>\n"
                         "━━━━━━━━━━━━━━━━━━━━\n"
-                        "Send one or more Telegram group links (one per line or separated by spaces):\n\n"
+                        "Send Telegram group links (one per line, or separated by spaces/commas):\n\n"
                         "<code>https://t.me/groupname</code>\n"
                         "<code>t.me/+invitehash</code>\n"
-                        "<code>@groupname</code>",
+                        "<code>@groupname</code>\n\n"
+                        "⚠️ Telegram message limit is 4096 characters. For a large list use "
+                        "<b>Import File</b> instead of pasting.",
                         _cancel_markup("rejoin_links"))
 
         elif data == "rejoin_import_file":
@@ -2807,7 +2886,9 @@ async def button_handler(update, context):
             await _edit(query,
                         "📂  <b>IMPORT LINKS</b>\n"
                         "━━━━━━━━━━━━━━━━━━━━\n"
-                        "Upload a <code>.txt</code> file containing Telegram links (one per line).",
+                        "Upload a <code>.txt</code> file containing Telegram links (one per line).\n\n"
+                        "Large lists are added in bulk automatically — no per-link confirmation.\n"
+                        "Telegram bot file limit: up to 20 MB.",
                         _cancel_markup("rejoin_links"))
 
         elif data == "rejoin_export":
@@ -2886,54 +2967,6 @@ async def button_handler(update, context):
         elif data == "rejoin_stats":
             await _edit(query, render_stats_text(ud), stats_menu())
 
-        # ── Link approval prompts ─────────────────────────────────
-        elif data == "appr_yes":
-            queue = context.user_data.get("approval_queue") or []
-            idx = int(context.user_data.get("approval_index", 0) or 0)
-            if queue and idx < len(queue):
-                link = queue[idx]
-                if link not in rej["approved"]:
-                    rej["approved"].append(link)
-                if link in rej.get("denied", []):
-                    try: rej["denied"].remove(link)
-                    except ValueError: pass
-                if link in rej.get("blacklist", []):
-                    try: rej["blacklist"].remove(link)
-                    except ValueError: pass
-                ud.save()
-                context.user_data["approval_index"] = idx + 1
-                log_activity(uid, "Approved link %s" % str(link)[:60])
-            await show_next_approval(context, uid, ud, query=query)
-
-        elif data == "appr_no":
-            queue = context.user_data.get("approval_queue") or []
-            idx = int(context.user_data.get("approval_index", 0) or 0)
-            if queue and idx < len(queue):
-                link = queue[idx]
-                if link not in rej.get("denied", []):
-                    rej.setdefault("denied", []).append(link)
-                ud.save()
-                context.user_data["approval_index"] = idx + 1
-                log_activity(uid, "Denied link %s" % str(link)[:60])
-            await show_next_approval(context, uid, ud, query=query)
-
-        elif data == "appr_skip_rest":
-            queue = context.user_data.get("approval_queue") or []
-            idx = int(context.user_data.get("approval_index", 0) or 0)
-            added = 0
-            for link in queue[idx:]:
-                if link not in rej["approved"] and link not in rej.get("blacklist", []) \
-                        and link not in rej.get("denied", []):
-                    rej["approved"].append(link)
-                    added += 1
-            ud.save()
-            context.user_data["approval_queue"] = []
-            context.user_data["approval_index"] = 0
-            log_activity(uid, "Approved remaining %d links" % added)
-            txt, kb = render_links_screen(
-                ud, 0, notice="✅  Approved remaining <b>%d</b> links." % added)
-            await _edit(query, txt, kb)
-
         # ── Settings: proxy, access, reset ────────────────────────
         elif data == "set_proxy":
             context.user_data["_state"] = PROXY_HOST
@@ -3010,7 +3043,6 @@ async def button_handler(update, context):
                 rej["leave_delay"] = DEFAULT_LEAVE_DELAY
                 rej["max_retries"] = DEFAULT_MAX_RETRIES
                 rej["retry_on_flood"] = True
-                rej["auto_approve"] = False
                 rej["log_mode"] = "round_summary"
                 rej["notifications"] = True
                 rej["running"] = False
@@ -3428,31 +3460,39 @@ async def message_handler(update, context):
 
     # ── Links: manual text input ─────────────────────────────────
     if state == SEND_LINKS:
-        links = normalize_link(msg)
+        raw = message.text or message.caption or ""
+        if len(raw) >= 3900:
+            done()
+            await reply(
+                "⚠️  <b>Message is too long for Telegram.</b>\n"
+                "Telegram truncates text messages at 4096 characters, so a large "
+                "link list pasted here would be cut off.\n\n"
+                "Please upload a <code>.txt</code> file via <b>Import File</b>.",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📂  Import File", callback_data="rejoin_import_file")],
+                    [InlineKeyboardButton("🔙  Back to Links", callback_data="rejoin_links")],
+                ]))
+            return None
+        links = normalize_link(raw)
         if not links:
             await reply("❌  <b>No valid Telegram links found.</b>\n"
-                        "Send links like <code>https://t.me/groupname</code> or "
-                        "<code>t.me/+invitehash</code>, one per line.\n\n"
+                        "Send links like <code>https://t.me/groupname</code>, "
+                        "<code>t.me/+invitehash</code> or <code>@groupname</code>.\n\n"
                         "Try again or /cancel.", _cancel_markup("rejoin_links"))
             return keep(SEND_LINKS)
-        added, auto = _start_link_approval(context, uid, ud, links)
-        if auto:
-            rej = ud.data.setdefault("rej", {})
-            done()
-            txt, kb = render_links_screen(
-                ud, 0, notice="✅  <b>Auto-approved %d new link(s).</b>" % added)
-            await reply(txt, kb)
-            log_activity(uid, "Auto-approved %d links" % added)
-            return None
-        if added == 0:
-            done()
-            txt, kb = render_links_screen(
-                ud, 0, notice="ℹ️  All links were already approved.")
-            await reply(txt, kb)
-            return None
+        added = _add_approved_links(ud, links)
+        ud.save()
         done()
-        await reply("🔍  Checking <b>%d</b> link(s) and starting approval..." % added)
-        await show_next_approval(context, uid, ud)
+        total = len((ud.data.get("rej") or {}).get("approved") or [])
+        if added:
+            notice = ("✅  <b>Added %d new link(s).</b>\nTotal approved: <b>%d</b>."
+                      % (added, total))
+            log_activity(uid, "Added %d links (total %d)" % (added, total))
+        else:
+            notice = ("ℹ️  <b>All links were already approved.</b>\n"
+                      "Total approved: <b>%d</b>." % total)
+        txt, kb = render_links_screen(ud, 0, notice=notice)
+        await reply(txt, kb)
         return None
 
     # ── Links: file import ───────────────────────────────────────
@@ -3460,6 +3500,12 @@ async def message_handler(update, context):
         if not message.document:
             await reply("📂  Please upload a <code>.txt</code> file with links, "
                         "or /cancel.", _cancel_markup("rejoin_links"))
+            return keep(WAIT_FILE)
+        if (getattr(message.document, "file_size", 0) or 0) > 20 * 1024 * 1024:
+            await reply("❌  <b>File is too large.</b>\n"
+                        "Telegram bot downloads are limited to 20 MB. "
+                        "Split the file into smaller parts and upload again.",
+                        _cancel_markup("rejoin_links"))
             return keep(WAIT_FILE)
         try:
             tg_file = await message.document.get_file()
@@ -3475,24 +3521,20 @@ async def message_handler(update, context):
                         "Upload another <code>.txt</code> file or /cancel.",
                         _cancel_markup("rejoin_links"))
             return keep(WAIT_FILE)
-        added, auto = _start_link_approval(context, uid, ud, links)
-        if auto:
-            done()
-            txt, kb = render_links_screen(
-                ud, 0, notice="✅  <b>Auto-approved %d new link(s).</b>" % added)
-            await reply(txt, kb)
-            log_activity(uid, "Imported and auto-approved %d links" % added)
-            return None
-        if added == 0:
-            done()
-            txt, kb = render_links_screen(
-                ud, 0, notice="ℹ️  All links in the file were already approved.")
-            await reply(txt, kb)
-            return None
+        added = _add_approved_links(ud, links)
+        ud.save()
         done()
-        await reply("🔍  Imported <b>%d</b> link(s). Checking and starting approval..."
-                    % added)
-        await show_next_approval(context, uid, ud)
+        total = len((ud.data.get("rej") or {}).get("approved") or [])
+        if added:
+            notice = ("✅  <b>Imported %d link(s), added %d new.</b>\n"
+                      "Total approved: <b>%d</b>." % (len(links), added, total))
+            log_activity(uid, "Imported %d links (added %d, total %d)"
+                         % (len(links), added, total))
+        else:
+            notice = ("ℹ️  <b>All links in the file were already approved.</b>\n"
+                      "Total approved: <b>%d</b>." % total)
+        txt, kb = render_links_screen(ud, 0, notice=notice)
+        await reply(txt, kb)
         return None
 
     # ── Authorized user input ────────────────────────────────────
@@ -3993,6 +4035,11 @@ def main():
 
     app = (Application.builder()
            .token(BOT_TOKEN)
+           .read_timeout(120)
+           .write_timeout(120)
+           .media_write_timeout(120)
+           .connect_timeout(30)
+           .pool_timeout(10)
            .post_init(_post_init)
            .post_shutdown(_post_shutdown)
            .build())

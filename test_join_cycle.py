@@ -22,7 +22,9 @@ from pathlib import Path
 from telethon.errors import (
     FloodWaitError, ChatForbiddenError, UserNotParticipantError,
     UserAlreadyParticipantError, ChannelPrivateError, UsernameInvalidError,
-    InviteHashExpiredError, PeerFloodError,
+    InviteHashExpiredError, PeerFloodError, InviteRequestSentError,
+    ChannelsTooMuchError, UserDeactivatedError, UserKickedError,
+    UserBannedInChannelError, ChatAdminRequiredError,
 )
 from telethon.tl.functions.channels import JoinChannelRequest, LeaveChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
@@ -302,7 +304,7 @@ def make_links(n, start=1):
 def make_ud(acc_phones, links=None, chunk_size=2, gap=5, join_delay=3,
             leave_delay=3, log_mode="round_summary", notifications=True,
             retry_on_flood=True, max_retries=2, log_channel=-1001234567890,
-            uid=1001, now_iso=None, log_channel_ok=True, auto_approve=False):
+            uid=1001, now_iso=None, log_channel_ok=True):
     accs = {}
     for p in acc_phones:
         accs[p] = {"ss": "session-%s" % p, "active": True,
@@ -313,7 +315,6 @@ def make_ud(acc_phones, links=None, chunk_size=2, gap=5, join_delay=3,
         "running": False, "paused": False, "round_in_progress": False,
         "joined_count": 0, "left_count": 0, "failed_count": 0,
         "flood_wait_count": 0,
-        "auto_approve": auto_approve,
         "last_error": "", "last_heartbeat": "", "last_stop_at": "",
         "last_cycle_at": "",
         "chunk_size": chunk_size,
@@ -475,23 +476,23 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([o["glabel"] for o in r["join"]],
                              ["G%d" % (links.index(o["link"]) + 1) for o in r["join"]])
         self.assertEqual(r1["counts"], {"join_ok": 8, "leave_ok": 0, "warn": 0,
-                                        "fail": 0, "skip": 0})
+                                        "fail": 0, "skip": 0, "request": 0})
         self.assertEqual(world.max_active["join"], 4)
         self.assertEqual(ud.save_count, 1)
 
         self.assertEqual(len(fbot.messages), 1)
         self.assertEqual(fbot.messages[0]["chat_id"], -1001234567890)
-        expected1 = "\n".join([
-            "🔄 Join Cycle — Round #1",
-            "━━━━━━━━━━━━━━━━━━━━",
-            "👤 A1  ➖ 0 left  ➕ 2 joined",
-            "👤 A2  ➖ 0 left  ➕ 2 joined",
-            "👤 A3  ➖ 0 left  ➕ 2 joined",
-            "👤 A4  ➖ 0 left  ➕ 2 joined",
-            "📊 Result: 8 joined • 0 left • 0 failed • 0 flood waits • 0 skipped",
-            "⏳ Round gap: 5 min",
-        ])
-        self.assertEqual(fbot.messages[0]["text"], expected1)
+        txt1 = fbot.messages[0]["text"]
+        self.assertEqual(fbot.messages[0]["kwargs"].get("parse_mode"),
+                         bot.ParseMode.HTML)
+        self.assertIn("🔄 <b>Join Cycle — Round #1</b>", txt1)
+        self.assertIn("<pre>", txt1)
+        self.assertIn("ACC    JOIN  LEFT  SKIP  FAIL   REQ  STATUS", txt1)
+        for label in ("A1", "A2", "A3", "A4"):
+            self.assertRegex(txt1, r"%s\s+2\s+0\s+0\s+0\s+0\s+OK" % label)
+        self.assertRegex(txt1, r"TOTAL\s+8\s+0\s+0\s+0\s+0")
+        self.assertIn("📊 <b>Result:</b> 8 joined • 0 left • 0 failed • 0 flood waits • 0 skipped", txt1)
+        self.assertIn("⏳ Round gap: 5 min", txt1)
 
         clock.advance(300)
         r2 = await engine.execute_round()
@@ -504,13 +505,14 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcomes(r["leave"]), ["ok", "ok"])
             self.assertEqual(outcomes(r["join"]), ["ok", "ok"])
         self.assertEqual(r2["counts"], {"join_ok": 8, "leave_ok": 8, "warn": 0,
-                                        "fail": 0, "skip": 0})
+                                        "fail": 0, "skip": 0, "request": 0})
         self.assertEqual(ud.data["rej"]["joined_count"], 16)
         self.assertEqual(ud.data["rej"]["left_count"], 8)
         self.assertEqual(len(fbot.messages), 2)
-        self.assertIn("👤 A1  ➖ 2 left  ➕ 2 joined", fbot.messages[1]["text"])
-        self.assertIn("📊 Result: 8 joined • 8 left • 0 failed • 0 flood waits • 0 skipped",
-                      fbot.messages[1]["text"])
+        txt2 = fbot.messages[1]["text"]
+        self.assertRegex(txt2, r"A1\s+2\s+2\s+0\s+0\s+0\s+OK")
+        self.assertIn("📊 <b>Result:</b> 8 joined • 8 left • 0 failed • 0 flood waits • 0 skipped",
+                      txt2)
 
     # ── 2. Chunking, pointer wrap, chunk larger than links ──
     async def test_chunking_and_pointer_wrap(self):
@@ -560,7 +562,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["counts"]["join_ok"], 6)
         self.assertEqual(res["counts"]["skip"], 4)
         line = bot.format_account_line(res["accounts"][0])
-        self.assertIn("⏭", line)
+        self.assertRegex(line, r"A1\s+3\s+0\s+2\s+0\s+0\s+OK")
         self.assertNotIn("❌", line)
 
     # ── 3. Leave skips for non-members + private invite links ──
@@ -616,7 +618,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcomes(res["accounts"][1]["join"]), ["ok", "ok"])
         self.assertEqual(outcomes(res["accounts"][2]["join"]), ["ok", "ok"])
         self.assertEqual(res["counts"], {"join_ok": 6, "leave_ok": 0, "warn": 1,
-                                        "fail": 0, "skip": 0})
+                                        "fail": 0, "skip": 0, "request": 0})
         self.assertEqual(ud.data["rej"]["flood_wait_count"], 1)
         task_p1 = [t for t, p in world.task_phone.items() if p == "p1"][0]
         task_p2 = [t for t, p in world.task_phone.items() if p == "p2"][0]
@@ -625,8 +627,9 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p1_sleeps, [3, 30, 30])
         self.assertEqual(p2_sleeps, [3])
         summary = fbot.log_texts(-1001234567890)[0]
-        self.assertIn("👤 A1  ➖ 0 left  ➕ 2 joined  ⚠️ 1 flood wait (30s)",
-                      summary)
+        self.assertIn("ACC    JOIN  LEFT  SKIP  FAIL   REQ  STATUS", summary)
+        self.assertRegex(summary, r"A1\s+2\s+0\s+0\s+0\s+0\s+FLOOD")
+        self.assertIn("FloodWait 30s — joined after retry", summary)
 
         # retries exhausted → fail flood reason, others unaffected
         links2 = make_links(4)
@@ -650,7 +653,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res2["counts"]["fail"], 1)
         self.assertEqual(res2["counts"]["join_ok"], 3)
         logs = fbot2.log_texts(-1001234567890)
-        self.assertTrue(any("G1: ❌ FloodWait 12s (retries exhausted)" in t
+        self.assertTrue(any("G1" in t and "FloodWait 12s (retries exhausted)" in t
                             for t in logs))
         self.assertEqual(ud2.data["rej"]["cycle_state"]["round_no"], 1)
 
@@ -681,8 +684,8 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         res = await engine.execute_round()
         by_label = {r["label"]: r for r in res["accounts"]}
         expect = {
-            "A1": ("fail", "banned"), "A2": ("fail", "invalid"),
-            "A3": ("fail", "private"), "A4": ("fail", "flood"),
+            "A1": ("fail", "forbidden"), "A2": ("fail", "invalid"),
+            "A3": ("fail", "private"), "A4": ("fail", "peer_flood"),
             "A5": ("fail", "fail"), "A6": ("skip", "already"),
         }
         for lbl, (oc, reason) in expect.items():
@@ -695,11 +698,14 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(logs), 1)
         txt = logs[0]
         self.assertIn("(Errors Only)", txt)
-        self.assertIn("G1: ❌ banned / invalid link", txt)
-        self.assertIn("G2: ❌ invalid link", txt)
-        self.assertIn("G3: ❌ private group / no access", txt)
-        self.assertIn("G4: ❌ FloodWait 0s", txt)
-        self.assertIn("G5: ❌ operation failed", txt)
+        self.assertIn("ACC    JOIN  LEFT  SKIP  FAIL   REQ  STATUS", txt)
+        self.assertRegex(txt, r"A1\s+0\s+0\s+0\s+1\s+0\s+FAIL")
+        self.assertIn("chat forbidden — account banned or group restricted", txt)
+        self.assertIn("invalid or expired link", txt)
+        self.assertIn("private group / no access", txt)
+        self.assertIn("Telegram anti-spam limit (PeerFlood)", txt)
+        self.assertIn("operation failed", txt)
+        self.assertNotIn("banned / invalid link", txt)
         self.assertNotIn("A6", txt)
         self.assertEqual(ud.data["rej"]["cycle_state"]["next_group_index"], 0)
 
@@ -728,7 +734,8 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st["current_chunk"], {"A2": links[2:4]})
         self.assertEqual(st["account_map"], {"A2": "p2"})
         summary = fbot.log_texts(-1001234567890)[0]
-        self.assertIn("👤 A1 — ❌ session invalid — re-login required", summary)
+        self.assertRegex(summary, r"A1\s+0\s+0\s+0\s+0\s+0\s+SESSION")
+        self.assertIn("session invalid — re-login required", summary)
         relog = [m for m in fbot.messages if m["chat_id"] == ud.user_id]
         self.assertEqual(len(relog), 1)
         self.assertIn("Re-login Required", relog[0]["text"])
@@ -811,7 +818,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
                          links[10:12])
         last_log = fbot.messages[-1]["text"]
         self.assertTrue(last_log.endswith("⏳ Round gap: 7 min"))
-        self.assertIn("📊 Result: 9 joined • 4 left", last_log)
+        self.assertIn("📊 <b>Result:</b> 9 joined • 4 left", last_log)
 
     # ── 8. Round gap actually waits before next round ──
     async def test_round_gap_enforced_and_restart_leftover_gap(self):
@@ -859,7 +866,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st2["round_no"], 2)
         self.assertEqual(st2["last_round_time"], "2026-12-18T10:05:00Z")
         self.assertEqual(st2["next_group_index"], 6)
-        self.assertTrue(any("🔄 Join Cycle — Round #2" in t
+        self.assertTrue(any("Join Cycle — Round #2" in t
                             for t in bot2.log_texts(-1001234567890)))
 
     # ── 9. Stop finishes round; pause at boundary preserves state ──
@@ -883,7 +890,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ud.data["rej"]["joined_count"], 8)
         self.assertEqual(sorted(sec for _, sec in sleeper.calls), [3, 3, 3, 3])
         self.assertEqual(len(fbot.messages), 1)
-        self.assertIn("📊 Result: 8 joined", fbot.messages[0]["text"])
+        self.assertIn("📊 <b>Result:</b> 8 joined", fbot.messages[0]["text"])
 
         # pause during round: round completes then paused loop
         ud2 = make_ud(phones, make_links(8), chunk_size=2, gap=5,
@@ -951,9 +958,11 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         await engine4.execute_round()
         self.assertEqual(fbot4.messages[0]["chat_id"], "@mychan")
         txt = fbot4.messages[0]["text"]
+        self.assertEqual(fbot4.messages[0]["kwargs"].get("parse_mode"),
+                         bot.ParseMode.HTML)
         self.assertIn("(Detailed)", txt)
-        self.assertIn("👤 A1", txt)
-        self.assertIn("➕ G1: ✅ joined", txt)
+        self.assertIn("<b>A1</b>", txt)
+        self.assertRegex(txt, r"JOIN\s+G1\s+✅ joined")
 
     # ── 11. Settings defaults/clamping + log channel display ──
     async def test_settings_defaults_clamping_and_channel_display(self):
@@ -1059,12 +1068,28 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_parsing_validation_and_start_guards(self):
         parsed = bot.normalize_link(
             "check https://t.me/GroupOne and t.me/+AbCdEf1234 "
-            "plus @Channel_XY and -1001234567890")
+            "plus @Channel_XY and https://t.me/c/1234567890")
         self.assertIn("https://t.me/GroupOne", parsed)
         self.assertIn("https://t.me/+AbCdEf1234", parsed)
         self.assertIn("https://t.me/Channel_XY", parsed)
-        self.assertIn("https://t.me/c/1234567890", parsed)
+        self.assertNotIn("https://t.me/c/1234567890", parsed)
         self.assertEqual(bot.normalize_link("no links here"), [])
+        self.assertEqual(bot.normalize_link("https://t.me/c/1234567890"), [])
+        self.assertEqual(bot.normalize_link("https://telegram.me/GroupOne"),
+                         ["https://t.me/GroupOne"])
+        self.assertEqual(bot.normalize_link("https://telegram.dog/GroupOne"),
+                         ["https://t.me/GroupOne"])
+        self.assertEqual(bot.normalize_link("tg://resolve?domain=GroupOne"),
+                         ["https://t.me/GroupOne"])
+        self.assertEqual(bot.normalize_link("tg://join?invite=AbC123"),
+                         ["https://t.me/+AbC123"])
+        self.assertEqual(bot.normalize_link("https://t.me/GroupOne/123?single"),
+                         ["https://t.me/GroupOne"])
+        self.assertEqual(bot.normalize_link("https://t.me/+AbC123?comment=9"),
+                         ["https://t.me/+AbC123"])
+        self.assertEqual(bot.normalize_link(
+            "https://t.me/group1,https://t.me/group2 https://t.me/group3;"),
+            ["https://t.me/group1", "https://t.me/group2", "https://t.me/group3"])
         self.assertEqual(bot.parse_log_channel("https://t.me/mychannel"),
                          "@mychannel")
         self.assertEqual(bot.parse_log_channel("t.me/mychannel"), "@mychannel")
@@ -1275,8 +1300,8 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ud.data["rej"]["notifications"])
             q, _ = await press(uid, "rejoin_retry_toggle")
             self.assertFalse(ud.data["rej"]["retry_on_flood"])
-            q, _ = await press(uid, "rejoin_autoapp_toggle")
-            self.assertTrue(ud.data["rej"]["auto_approve"])
+            self.assertNotIn("rejoin_autoapp_toggle",
+                             all_callbacks(bot.rejoin_settings_menu(ud)))
             # input prompts
             q, ctx = await press(uid, "rejoin_set_chunk")
             self.assertEqual(ctx.user_data.get("_state"), bot.SET_CHUNK_SIZE)
@@ -1309,7 +1334,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             ud.data["rej"].update(chunk_size=9, round_gap_minutes=40,
                                   join_delay=20, leave_delay=20,
                                   max_retries=5, retry_on_flood=False,
-                                  auto_approve=True, log_mode="detailed",
+                                  log_mode="detailed",
                                   notifications=False, joined_count=7)
             q, _ = await press(uid, "reset_settings_confirm")
             rej = ud.data["rej"]
@@ -1317,7 +1342,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
                               rej["join_delay"], rej["leave_delay"],
                               rej["max_retries"]), (2, 5, 3, 3, 2))
             self.assertTrue(rej["retry_on_flood"])
-            self.assertFalse(rej["auto_approve"])
+            self.assertNotIn("auto_approve", rej)
             self.assertEqual(rej["log_mode"], "round_summary")
             self.assertTrue(rej["notifications"])
             self.assertEqual(rej["joined_count"], 7)
@@ -1444,93 +1469,116 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         finally:
             bot.USER_DATA_CACHE.pop(uid, None)
 
-    # ── 18. Link approval flows (manual, auto, dead link, file import) ──
-    async def test_link_approval_flows(self):
+    # ── 18. Link adding: bulk direct-add, warning, full-file import ──
+    async def test_link_adding_bulk_and_file_import(self):
         uid = bot.OWNER_ID
         ud = make_ud(["p1"], [], uid=uid, log_channel=-100123)
         bot.USER_DATA_CACHE[uid] = ud
         orig_get_client = bot.get_client
         orig_check_dead = bot.check_link_dead
+        dead_calls = []
 
         async def no_client(phone, user_data):
             return None
 
+        async def dead_only(client, link):
+            dead_calls.append(link)
+            return True
+
         bot.get_client = no_client
+        bot.check_link_dead = dead_only
         try:
             b = FakeBot()
-            ctx, upd = await send_state(uid, bot.SEND_LINKS,
-                                        "https://t.me/one\nhttps://t.me/two", b=b)
+            # manual text input adds all links directly — no approval queue
+            ctx, upd = await send_state(
+                uid, bot.SEND_LINKS,
+                "https://t.me/groupone\nhttps://t.me/grouptwo t.me/groupthree", b=b)
             self.assertIsNone(ctx.user_data["_state"])
-            self.assertEqual(ctx.user_data["approval_queue"],
-                             ["https://t.me/one", "https://t.me/two"])
-            prompt = [m for m in b.messages
-                      if "APPROVE LINK?" in m["text"]][-1]
-            kb = prompt["kwargs"]["reply_markup"]
-            self.assertEqual(all_callbacks(kb),
-                             ["appr_yes", "appr_no", "appr_skip_rest"])
-            q, _ = await press(uid, "appr_yes", ctx, b=b)
-            self.assertEqual(ud.data["rej"]["approved"], ["https://t.me/one"])
-            self.assertIn("APPROVE LINK?", q.edits[-1][0])
-            self.assertIn("https://t.me/two", q.edits[-1][0])
-            q, _ = await press(uid, "appr_no", ctx, b=b)
-            self.assertEqual(ud.data["rej"]["denied"], ["https://t.me/two"])
-            self.assertIn("All links processed", q.edits[-1][0])
+            self.assertNotIn("approval_queue", ctx.user_data)
+            self.assertEqual(ud.data["rej"]["approved"],
+                             ["https://t.me/groupone", "https://t.me/grouptwo",
+                              "https://t.me/groupthree"])
+            self.assertEqual(ud.data["rej"]["blacklist"], [])
+            reply_text = upd.message.replies[-1][0]
+            self.assertIn("Added 3 new link(s)", reply_text)
+            self.assertIn("Total approved: <b>3</b>", reply_text)
+            self.assertFalse(any("APPROVE LINK?" in m["text"] for m in b.messages))
+            self.assertEqual(dead_calls, [])
 
-            # skip rest
-            ctx2, upd = await send_state(uid, bot.SEND_LINKS,
-                                         "https://t.me/three https://t.me/four", b=b)
-            q, _ = await press(uid, "appr_skip_rest", ctx2, b=b)
-            self.assertIn("https://t.me/three", ud.data["rej"]["approved"])
-            self.assertIn("https://t.me/four", ud.data["rej"]["approved"])
-
-            # auto approve
-            ud.data["rej"]["auto_approve"] = True
-            ctx, upd = await send_state(uid, bot.SEND_LINKS, "https://t.me/five", b=b)
+            # re-adding removes false blacklist/denied entries
+            ud.data["rej"]["blacklist"] = ["https://t.me/groupone", "https://t.me/blackbad"]
+            ud.data["rej"]["denied"] = ["https://t.me/grouptwo"]
+            ctx, upd = await send_state(
+                uid, bot.SEND_LINKS,
+                "https://t.me/groupone https://t.me/grouptwo", b=b)
             self.assertIsNone(ctx.user_data["_state"])
-            self.assertIn("https://t.me/five", ud.data["rej"]["approved"])
-            self.assertIn("Auto-approved", upd.message.replies[-1][0])
-            ud.data["rej"]["auto_approve"] = False
+            self.assertEqual(ud.data["rej"]["approved"].count("https://t.me/groupone"), 1)
+            self.assertIn("already approved", upd.message.replies[-1][0])
+            self.assertEqual(ud.data["rej"]["blacklist"], ["https://t.me/blackbad"])
+            self.assertEqual(ud.data["rej"]["denied"], [])
 
-            # dead link blacklisted and skipped
-            async def dead_only(client, link):
-                return link == "https://t.me/dead"
+            # near Telegram's 4096-char limit -> refuse and offer file import
+            long_text = "\n".join("https://t.me/g%04d" % i for i in range(250))
+            self.assertGreaterEqual(len(long_text), 3900)
+            ctx, upd = await send_state(uid, bot.SEND_LINKS, long_text, b=b)
+            self.assertIsNone(ctx.user_data["_state"])
+            self.assertIn("Message is too long", upd.message.replies[-1][0])
+            self.assertIn("Import File", upd.message.replies[-1][0])
+            kb = upd.message.replies[-1][1]["reply_markup"]
+            self.assertIn("rejoin_import_file", all_callbacks(kb))
+            self.assertEqual(len(ud.data["rej"]["approved"]), 3)
 
-            async def fake_client(phone, user_data):
-                return types.SimpleNamespace(disconnect=lambda: None)
-
-            bot.get_client = fake_client
-            bot.check_link_dead = dead_only
-            ctx = FakeCtx(b)
-            ctx.user_data["approval_queue"] = ["https://t.me/dead",
-                                               "https://t.me/alive"]
-            ctx.user_data["approval_index"] = 0
-            await bot.show_next_approval(ctx, uid, ud)
-            self.assertIn("https://t.me/dead", ud.data["rej"]["blacklist"])
-            sent = [m for m in b.messages if "APPROVE LINK?" in m["text"]][-1]
-            self.assertIn("https://t.me/alive", sent["text"])
-            bot.get_client = no_client
-            bot.check_link_dead = orig_check_dead
-
-            # file import (non-auto)
+            # file import: 600 links must all be stored, no truncation
             class Doc:
+                file_size = 25000
+
                 async def get_file(self):
                     class F:
                         async def download_as_bytearray(self):
-                            return bytearray(
-                                b"https://t.me/fileone\nhttps://t.me/filetwo\n")
+                            lines = ["https://t.me/file%04d" % i for i in range(600)]
+                            return bytearray(("\n".join(lines) + "\n").encode())
                     return F()
 
-            # send_state helper doesn't accept document; build manually
             upd2 = FakeMessageUpdate(uid, "", document=Doc())
             ctx2 = FakeCtx(b)
             ctx2.user_data["_state"] = bot.WAIT_FILE
             await bot.message_handler(upd2, ctx2)
             self.assertIsNone(ctx2.user_data["_state"])
-            self.assertEqual(ctx2.user_data["approval_queue"],
-                             ["https://t.me/fileone", "https://t.me/filetwo"])
-            self.assertIn("Imported", upd2.message.replies[-1][0])
-            self.assertTrue(any("APPROVE LINK?" in t and "fileone" in t
-                                for t in b.log_texts()))
+            self.assertEqual(len(ud.data["rej"]["approved"]), 603)
+            self.assertEqual(ud.data["rej"]["approved"][-1], "https://t.me/file0599")
+            self.assertIn("Imported 600 link(s), added 600 new", upd2.message.replies[-1][0])
+            self.assertIn("Total approved: <b>603</b>", upd2.message.replies[-1][0])
+            screen, kb2 = bot.render_links_screen(ud, 0)
+            self.assertIn("APPROVED LINKS (603)", screen)
+            self.assertIn("Page 1 / 76", screen)
+            self.assertEqual(dead_calls, [])
+
+            # file import normalizes all supported link forms and ignores private c/ links
+            class Doc2(Doc):
+                async def get_file(self):
+                    class F:
+                        async def download_as_bytearray(self):
+                            return bytearray((
+                                "https://telegram.me/FileGroup\n"
+                                "tg://join?invite=NewHash\n"
+                                "https://t.me/FileGroup/42\n"
+                                "https://t.me/c/12345\n"
+                                "https://t.me/file0000\n").encode())
+                    return F()
+
+            upd3 = FakeMessageUpdate(uid, "", document=Doc2())
+            ctx3 = FakeCtx(b)
+            ctx3.user_data["_state"] = bot.WAIT_FILE
+            await bot.message_handler(upd3, ctx3)
+            self.assertIsNone(ctx3.user_data["_state"])
+            approved = ud.data["rej"]["approved"]
+            self.assertIn("https://t.me/FileGroup", approved)
+            self.assertIn("https://t.me/+NewHash", approved)
+            self.assertEqual(approved.count("https://t.me/FileGroup"), 1)
+            self.assertNotIn("https://t.me/c/12345", approved)
+            self.assertIn("Imported 3 link(s), added 2 new", upd3.message.replies[-1][0])
+            self.assertEqual(len(approved), 605)
+            self.assertEqual(dead_calls, [])
         finally:
             bot.get_client = orig_get_client
             bot.check_link_dead = orig_check_dead
@@ -1813,7 +1861,86 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             bot.StringSession.save = orig_save
             bot.USER_DATA_CACHE.pop(uid, None)
 
-    # ── 23. Cancel command / no legacy scope / original file untouched ──
+    # ── 23. Join requests + extra error classifications ──
+    async def test_join_requests_and_extra_error_classifications(self):
+        links = make_links(8)
+        ud = make_ud(["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"],
+                     links, chunk_size=1, gap=5)
+
+        def behavior(client, action, link):
+            if action != "join":
+                return None
+            return {
+                "c1": InviteRequestSentError(None),
+                "c2": ChannelsTooMuchError(None),
+                "c3": UserKickedError(None),
+                "c4": UserBannedInChannelError(None),
+                "c5": ChatAdminRequiredError(None),
+                "c6": UserDeactivatedError(None),
+                "c7": ChatForbiddenError(None),
+                "c8": None,
+            }[client.phone]
+
+        world = World(behavior=behavior)
+        engine, fbot, _, _ = make_engine(ud, world)
+        res = await engine.execute_round()
+        by_label = {r["label"]: r for r in res["accounts"]}
+        self.assertEqual(
+            (by_label["A1"]["join"][0]["outcome"],
+             by_label["A1"]["join"][0].get("reason")), ("request", None))
+        self.assertEqual(by_label["A2"]["join"][0]["reason"], "limit")
+        self.assertEqual(by_label["A3"]["join"][0]["reason"], "kicked")
+        self.assertEqual(by_label["A4"]["join"][0]["reason"], "banned")
+        self.assertEqual(by_label["A5"]["join"][0]["reason"], "private")
+        self.assertEqual(by_label["A6"]["join"][0]["reason"], "session")
+        self.assertEqual(by_label["A7"]["join"][0]["reason"], "forbidden")
+        self.assertEqual(by_label["A8"]["join"][0]["outcome"], "ok")
+        self.assertEqual(res["counts"], {
+            "join_ok": 1, "leave_ok": 0, "warn": 0,
+            "fail": 6, "skip": 0, "request": 1})
+        txt = fbot.log_texts(-1001234567890)[0]
+        self.assertEqual(fbot.messages[0]["kwargs"].get("parse_mode"),
+                         bot.ParseMode.HTML)
+        self.assertRegex(txt, r"A1\s+0\s+0\s+0\s+0\s+1\s+REQUEST")
+        self.assertRegex(txt, r"A2\s+0\s+0\s+0\s+1\s+0\s+FAIL")
+        self.assertRegex(txt, r"A8\s+1\s+0\s+0\s+0\s+0\s+OK")
+        for expected in (
+                "join request sent",
+                "account channel limit reached",
+                "account kicked from group",
+                "account banned in group",
+                "private group / no access",
+                "session invalid — re-login required",
+                "chat forbidden — account banned or group restricted"):
+            self.assertIn(expected, txt)
+        self.assertIn("Join requests sent: 1", txt)
+
+    # ── 24. Long HTML logs split safely with balanced tags ──
+    async def test_log_splitting_keeps_html_balanced(self):
+        text = "<pre>\n" + "\n".join("ROW%03d  1  2  3" % i for i in range(300)) + "\n</pre>"
+        chunks = bot._split_log_text(text, limit=500)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 500)
+            self.assertEqual(chunk.count("<pre>"), chunk.count("</pre>"))
+            self.assertTrue(chunk.startswith("<pre>"))
+            self.assertTrue(chunk.endswith("</pre>"))
+        combined = "\n".join(c[len("<pre>"):-len("</pre>")].strip("\n")
+                             for c in chunks)
+        self.assertEqual(combined.count("ROW"), 300)
+        self.assertIn("ROW000", combined)
+        self.assertIn("ROW299", combined)
+
+        tagged = "<b>\n" + "\n".join("line %03d" % i for i in range(120)) + "\n</b>"
+        tchunks = bot._split_log_text(tagged, limit=260)
+        self.assertGreater(len(tchunks), 1)
+        for chunk in tchunks:
+            self.assertLessEqual(len(chunk), 260)
+            self.assertEqual(chunk.count("<b>"), chunk.count("</b>"))
+            self.assertTrue(chunk.startswith("<b>"))
+            self.assertTrue(chunk.endswith("</b>"))
+
+    # ── 25. Cancel command / no legacy scope / original file untouched ──
     async def test_scope_and_cancel_cleanup(self):
         uid = bot.OWNER_ID
         ud = make_ud([], [], uid=uid)
@@ -1845,6 +1972,8 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             "notify_owner", "rejoin_toggle", "rej_stats", "SET_API",
             "CUSTOM_GAP", "CUSTOM_CYCLES", "GROUP_SET", "WELCOME_TXT",
             "GROUP_MANAGER", "scrap_add_task", "member_scraper",
+            "appr_yes", "appr_no", "appr_skip_rest", "approval_queue",
+            "auto_approve",
         ]
         for token in forbidden:
             self.assertNotIn(token, source, "legacy token found: %s" % token)
