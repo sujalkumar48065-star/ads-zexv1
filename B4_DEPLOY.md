@@ -1,22 +1,30 @@
-# Render — b4.py bot
+# Render — b4.py Join Cycle Bot
 
-Render service `ads-zexv1` now runs `python b4.py` from this repository.
+Render service `ads-zexv1` runs `python b4.py` from this repository.
 
-## Why b4.py
+## What is in b4.py
 
-`/sdcard/adsbot/b2.py` does not exist. The latest bot file in
-`/sdcard/Ads bot/` is `b4.py` (with `test_join_cycle.py`, 19 tests passing), so
-that file is deployed here.
+`b4.py` is a clean rewrite containing only:
 
-## What changed in b4.py
+- **Join Cycle**: parallel per-account rotating join/leave rounds, circular
+  chunks, chunk size, separate round gap, join/leave delays, FloodWait retries,
+  pause/stop, persistent round state, per-account re-login handling.
+- **Accounts & Links**: account add/re-login (OTP + 2FA), account toggle/remove,
+  approved links, approval queue, dead-link blacklist, import/export.
+- **Access**: owner + authorized users (`/adduser`, `/removeuser`, `/users`).
+- **Settings**: proxy configuration, Join Cycle/reset settings, log channel
+  settings.
+- **Logs & Notifications**: verified log channel is required before starting;
+  a channel is saved/displayed as configured only after a real test message
+  succeeds. Round logs (Round Summary / Detailed / Errors Only) and re-login
+  alerts respect the Notifications ON/OFF toggle. No start/owner notification
+  spam.
+- Removed all unrelated legacy modules, handlers, states, menus and callbacks.
 
-- Live API credentials removed from source defaults; Render env vars provide
-  `API_ID`, `API_HASH`, `BOT_TOKEN`, `OWNER_ID`, storage and log settings.
-- Start command in `render.yaml` is `python b4.py`.
-- `tg_storage.py` is already in the repo root, so `from tg_storage import STORAGE`
-  works on Render.
-- `_start_keep_alive()` binds `$PORT` for Render health checks and self-pings
-  `/health`.
+Live API credentials are not stored in the repo defaults; Render env vars
+provide `API_ID`, `API_HASH`, `BOT_TOKEN`, `OWNER_ID`, storage and log
+settings. `_start_keep_alive()` binds `$PORT` for Render health checks and
+self-pings `/health`.
 
 ## Render environment (already set in dashboard)
 
@@ -29,16 +37,15 @@ STORAGE_CHANNEL_ID
 STORAGE_NAMESPACE=ads-zexv1
 STORAGE_CHUNK_SIZE=8388608
 STORAGE_DEBOUNCE=1.5
-LOG_CHAT_ID
-LOG_CHAT_INVITE
-SELF_PING_INTERVAL=300
+SELF_PING_INTERVAL=600
 PYTHON_VERSION=3.12.7
 ```
 
 ## Tests before deploy
 
 ```bash
-python3 test_join_cycle.py      # 19 tests OK
+python3 -m py_compile b4.py test_join_cycle.py
+python3 test_join_cycle.py      # 23 tests OK
 ```
 
 ## Rollback
