@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: python "ads by zexv2.py"
+    startCommand: python b4.py
     healthCheckPath: /health
     envVars:
       - key: API_ID
