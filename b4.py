@@ -50,10 +50,17 @@ try:
         UserNotParticipantError, UserBannedInChannelError,
         PhoneCodeInvalidError, PhoneCodeExpiredError, PasswordHashInvalidError,
     )
-    from telethon.tl.functions.channels import JoinChannelRequest, LeaveChannelRequest
-    from telethon.tl.functions.messages import (
-        ImportChatInviteRequest, CheckChatInviteRequest,
+    from telethon.tl.functions.channels import (
+        JoinChannelRequest, LeaveChannelRequest, GetFullChannelRequest,
     )
+    from telethon.tl.functions.messages import (
+        ImportChatInviteRequest, CheckChatInviteRequest, GetFullChatRequest,
+    )
+    from telethon.tl.functions.account import UpdateProfileRequest
+    from telethon.tl.functions.photos import (
+        UploadProfilePhotoRequest, DeletePhotosRequest, GetUserPhotosRequest,
+    )
+    from telethon.tl.functions.users import GetFullUserRequest
     from telethon.tl.types import ChatInviteAlready
     from telethon.sessions import StringSession
 except ImportError:
@@ -73,10 +80,17 @@ except ImportError:
         UserNotParticipantError, UserBannedInChannelError,
         PhoneCodeInvalidError, PhoneCodeExpiredError, PasswordHashInvalidError,
     )
-    from telethon.tl.functions.channels import JoinChannelRequest, LeaveChannelRequest
-    from telethon.tl.functions.messages import (
-        ImportChatInviteRequest, CheckChatInviteRequest,
+    from telethon.tl.functions.channels import (
+        JoinChannelRequest, LeaveChannelRequest, GetFullChannelRequest,
     )
+    from telethon.tl.functions.messages import (
+        ImportChatInviteRequest, CheckChatInviteRequest, GetFullChatRequest,
+    )
+    from telethon.tl.functions.account import UpdateProfileRequest
+    from telethon.tl.functions.photos import (
+        UploadProfilePhotoRequest, DeletePhotosRequest, GetUserPhotosRequest,
+    )
+    from telethon.tl.functions.users import GetFullUserRequest
     from telethon.tl.types import ChatInviteAlready
     from telethon.sessions import StringSession
 
@@ -189,7 +203,8 @@ load_api_config()
 # Pending text-input states (only for flows that need typed input)
 (PHONE, OTP, PASSWORD, PROXY_HOST, SET_CHUNK_SIZE, SET_ROUND_GAP,
  SET_JOIN_DELAY, SET_LEAVE_DELAY, SET_LOG_CHANNEL, SET_MAX_RETRIES,
- SEND_LINKS, WAIT_FILE, AUTH_USER_ADD) = range(13)
+ SEND_LINKS, WAIT_FILE, AUTH_USER_ADD, ACC_NAME, ACC_BIO,
+ ACC_PHOTO) = range(16)
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
@@ -477,6 +492,12 @@ def default_rejoin_data():
         "approved": [],
         "denied": [],
         "blacklist": [],
+        "link_meta": {},
+        "excluded_links": [],
+        "link_filters": {"group": True, "channel": True,
+                         "channel_discussion": True, "unknown": True},
+        "last_scan_at": "",
+        "link_scan_stop": False,
         "running": False,
         "paused": False,
         "round_in_progress": False,
@@ -547,7 +568,7 @@ class UserData:
                         merged = dict(rej["cycle_state"])
                         merged.update(value)
                         rej["cycle_state"] = merged
-                elif key in ("approved", "denied", "blacklist"):
+                elif key in ("approved", "denied", "blacklist", "excluded_links"):
                     if isinstance(value, list):
                         rej[key] = [str(x) for x in value if str(x).strip()]
                 else:
@@ -712,11 +733,13 @@ def normalize_link(text):
     """Extract clean, joinable Telegram links from arbitrary text.
 
     Handles pasted text, comma/space separated lists, message links
-    (``t.me/name/123``), invite links, ``@username`` and ``tg://`` URLs.
-    Private ``t.me/c/...`` message links are ignored because they cannot be
-    used to join a group from another account.
+    (``t.me/name/123``), private message links (``t.me/c/<id>/<msg>`` ->
+    ``https://t.me/c/<id>``), invite links, ``@username`` and ``tg://`` URLs.
+    Zero-width/BOM characters and HTML entities from copied files are
+    cleaned first so a single stray character cannot drop a whole list.
     """
-    text = (text or "").strip()
+    text = html.unescape(str(text or ""))
+    text = re.sub(r"[\u200b-\u200f\u2060\ufeff\x00]", "", text).strip()
     if not text:
         return []
     text = re.sub(r'https?://(?:www\.)?telegram\.(?:me|dog)/', 'https://t.me/', text, flags=re.I)
@@ -730,8 +753,11 @@ def normalize_link(text):
     found = []
 
     def add_public(username):
-        username = str(username or "").strip().strip(".,;:!?)]}\"'")
-        if not re.fullmatch(r'[A-Za-z0-9_]{5,32}', username):
+        match = re.match(r'[A-Za-z0-9_]+', str(username or "").strip())
+        if not match:
+            return
+        username = match.group(0)
+        if not (2 <= len(username) <= 32):
             return
         key = "u:" + username.lower()
         if key in seen:
@@ -740,14 +766,26 @@ def normalize_link(text):
         found.append("https://t.me/" + username)
 
     def add_invite(invite_hash):
-        invite_hash = str(invite_hash or "").strip().strip(".,;:!?)]}\"'")
-        if not re.fullmatch(r'[A-Za-z0-9_-]+', invite_hash):
+        match = re.match(r'[A-Za-z0-9_-]+',
+                         str(invite_hash or "").strip().lstrip("+"))
+        if not match:
             return
+        invite_hash = match.group(0)
         key = "i:" + invite_hash
         if key in seen:
             return
         seen.add(key)
         found.append("https://t.me/+" + invite_hash)
+
+    def add_private(channel_id):
+        channel_id = str(channel_id or "").strip()
+        if not channel_id.isdigit():
+            return
+        key = "c:" + channel_id
+        if key in seen:
+            return
+        seen.add(key)
+        found.append("https://t.me/c/" + channel_id)
 
     def parse_path(raw_path):
         path = str(raw_path or "").strip()
@@ -758,16 +796,22 @@ def normalize_link(text):
         if parts[0] == "s" and len(parts) > 1:
             parts = parts[1:]
         head = parts[0]
-        if head == "joinchat" and len(parts) > 1:
+        low = head.lower()
+        if low == "joinchat" and len(parts) > 1:
             add_invite(parts[1])
             return
         if head.startswith("+"):
             add_invite(head[1:])
             return
-        if head == "c":
-            # t.me/c/<id> is a private message link, not a join link.
+        if low == "c":
+            # t.me/c/<id>/<msg> is a private message link. Keep the base
+            # t.me/c/<id> link so the file content is never silently dropped;
+            # accounts already in that chat can resolve it, others will get
+            # a clear per-link failure in the round log instead of "no links".
+            if len(parts) > 1:
+                add_private(parts[1])
             return
-        if head.lower() in {
+        if low in {
             "share", "iv", "addstickers", "addemoji", "proxy", "socks",
             "login", "setlanguage", "bg", "invoice", "contact", "joinchat",
         }:
@@ -775,12 +819,44 @@ def normalize_link(text):
         add_public(head)
 
     for match in re.finditer(
-            r"(?:https?://)?(?:t\.me|telegram\.(?:me|dog))/([^\s,;|<>\'\"\]\)]+)",
+            r"(?:https?://)?(?:t\.me|telegram\.(?:me|dog)|telesco\.pe)/([^\s,;|<>\'\"\]\)]+)",
             text, flags=re.I):
         parse_path(match.group(1))
     for match in re.finditer(r'(?<!\w)@([A-Za-z0-9_]{5,32})(?!\w)', text):
         add_public(match.group(1))
     return found
+
+
+def decode_link_file(raw_bytes):
+    """Decode an uploaded links file regardless of its text encoding.
+
+    Supports UTF-8/UTF-8-BOM, UTF-16 and UTF-32 (common when a list is
+    copied/saved on Windows), and falls back to latin-1 for binary-ish
+    files so any embedded ``t.me`` text is still found instead of being
+    discarded by a strict UTF-8 decode.
+    """
+    raw = bytes(raw_bytes or b"")
+    if not raw:
+        return ""
+    for bom, encoding in ((b"\xff\xfe\x00\x00", "utf-32"),
+                          (b"\x00\x00\xfe\xff", "utf-32"),
+                          (b"\xff\xfe", "utf-16"),
+                          (b"\xfe\xff", "utf-16")):
+        if raw.startswith(bom):
+            try:
+                return raw.decode(encoding)
+            except Exception:
+                break
+    try:
+        return raw.decode("utf-8-sig")
+    except Exception:
+        return raw.decode("latin-1", errors="ignore")
+
+
+def _is_text_link_document(document):
+    name = (getattr(document, "file_name", "") or "").lower()
+    mime = (getattr(document, "mime_type", "") or "").lower()
+    return name.endswith(".txt") or mime.startswith("text/")
 
 async def check_link_dead(client, link):
     """Return True only for links that are clearly dead/invalid."""
@@ -1940,6 +2016,7 @@ def render_dashboard_text(ud):
             st.get("round_no", 0), st.get("next_group_index", 0)),
         "     Approved links: %d  •  Chunk size: %d  •  Groups/round: up to %d"
         % (len(rej.get("approved") or []), settings["chunk_size"], per_round),
+        "     Link types: %s" % esc(format_link_type_summary(ud)),
         "     Round gap: %s  •  Next round: %s" % (
             _format_gap_label(settings["round_gap_minutes"]), esc(next_txt)),
         "     Totals: %d joined • %d left • %d failed • %d flood waits" % (
@@ -1975,8 +2052,98 @@ def accounts_menu(ud):
         if not active:
             rows.append([InlineKeyboardButton("🔁  Re-login %s" % phone,
                                               callback_data="relogin_acc_%s" % phone)])
+        rows.append([InlineKeyboardButton("⚙️  Manage %s" % phone,
+                                          callback_data="accm_%s" % phone)])
     rows.append([InlineKeyboardButton("🔙  Back", callback_data="back_main")])
     return InlineKeyboardMarkup(rows)
+
+
+def _account_label(ud, phone):
+    amap = ((ud.data.get("rej") or {}).get("cycle_state") or {}).get("account_map") or {}
+    for label, mapped in amap.items():
+        if mapped == phone:
+            return label
+    return "—"
+
+
+def render_account_manage_text(ud, phone, notice=None):
+    info = (ud.data.get("acc") or {}).get(phone) or {}
+    active = bool(info.get("active", True))
+    lines = ["⚙️  <b>MANAGE ACCOUNT</b>", "━━━━━━━━━━━━━━━━━━━━", ""]
+    if notice:
+        lines += [notice, ""]
+    lines += [
+        "📱  Phone: <code>%s</code>" % esc(phone),
+        "🏷️  Label: <b>%s</b>  •  Status: <b>%s</b>"
+        % (esc(_account_label(ud, phone)), "ON" if active else "OFF"),
+        "👤  Name: %s" % esc(info.get("name") or "—"),
+        "🔗  Username: %s" % (esc("@" + info["username"]) if info.get("username") else "—"),
+        "📝  Bio: %s" % esc(info.get("bio") or "—"),
+        "🖼️  Profile photo: <b>%s</b>"
+        % ("set" if info.get("has_photo") else "not set / not fetched"),
+        "",
+        "• Name / Bio / DP changes apply on Telegram through this account's "
+        "own session (MTProto), not through the bot token.",
+        "• Use <b>Refresh Profile</b> to pull the current name, username "
+        "and bio from Telegram.",
+    ]
+    return "\n".join(lines)
+
+
+def account_manage_menu(phone):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️  Set Name", callback_data="accname_%s" % phone),
+         InlineKeyboardButton("📝  Set Bio", callback_data="accbio_%s" % phone)],
+        [InlineKeyboardButton("🖼️  Set DP (send photo)", callback_data="accphoto_%s" % phone),
+         InlineKeyboardButton("❌  Remove DP", callback_data="accdeldp_%s" % phone)],
+        [InlineKeyboardButton("🔄  Refresh Profile", callback_data="accrefresh_%s" % phone),
+         InlineKeyboardButton("🔁  Re-login", callback_data="relogin_acc_%s" % phone)],
+        [InlineKeyboardButton("🔙  Back to Accounts", callback_data="menu_accounts")],
+    ])
+
+
+async def _run_with_account(phone, ud, action):
+    client = await get_client(phone, ud)
+    if not client:
+        raise RuntimeError("account session invalid — re-login this account first")
+    try:
+        return await action(client)
+    finally:
+        try:
+            disc = getattr(client, "disconnect", None)
+            if callable(disc):
+                res = disc()
+                if hasattr(res, "__await__"):
+                    await res
+        except Exception:
+            pass
+
+
+async def _refresh_account_profile(phone, ud):
+    info = (ud.data.get("acc") or {}).get(phone)
+    if not isinstance(info, dict):
+        raise RuntimeError("account not found")
+
+    async def _do(client):
+        me = await client.get_me()
+        name = ("%s %s" % (getattr(me, "first_name", "") or "",
+                           getattr(me, "last_name", "") or "")).strip()
+        if name:
+            info["name"] = name
+        if getattr(me, "username", None):
+            info["username"] = me.username
+        info["has_photo"] = bool(getattr(me, "photo", None))
+        try:
+            full = await client(GetFullUserRequest(me))
+            info["bio"] = getattr(getattr(full, "full_user", None),
+                                  "about", "") or ""
+        except Exception:
+            pass
+        return me
+
+    await _run_with_account(phone, ud, _do)
+    ud.save()
+    return info
 
 
 def render_accounts_text(ud):
@@ -1987,7 +2154,9 @@ def render_accounts_text(ud):
         "Active: <b>%d</b> / %d total\n\n"
         "• Tap an account button to toggle it ON/OFF for Join Cycle.\n"
         "• Disabled accounts are skipped and their joined groups are cleaned up.\n"
-        "• If a session becomes invalid, use <b>Re-login</b>."
+        "• If a session becomes invalid, use <b>Re-login</b>.\n"
+        "• Tap <b>Manage</b> on an account to change its name, bio or DP, "
+        "or remove its DP — applied on Telegram via that account."
         % (active, total)
     )
 
@@ -2007,6 +2176,7 @@ def render_rejoin_text(ud, notice=None):
         "👥  Accounts: <b>%d</b> active / %d total" % (active, total),
         "📋  Approved links: <b>%d</b>  •  🧩  Chunk size: <b>%d</b>"
         % (len(rej.get("approved") or []), settings["chunk_size"]),
+        "🔎  Link types: %s" % esc(format_link_type_summary(ud)),
         "🔁  Round: <b>#%d</b>  •  📍  Next index: <b>%d</b>"
         % (int(st.get("round_no", 0) or 0), int(st.get("next_group_index", 0) or 0)),
         "⏱️  Round gap: <b>%s</b>  •  Next round: <b>%s</b>"
@@ -2140,6 +2310,63 @@ def log_settings_menu(ud):
     ])
 
 
+def _link_meta_suffix(rej, link):
+    info = _link_meta(rej).get(link)
+    if not isinstance(info, dict) or not info:
+        return ""
+    kind = info.get("kind") if info.get("kind") in LINK_KINDS else "unknown"
+    label = LINK_KIND_LABELS[kind].split(" (")[0]
+    suffix = " — %s" % label
+    if isinstance(info.get("members"), int):
+        suffix += " • %s members" % _fmt_count(info["members"])
+    return suffix
+
+
+def render_link_scan_screen(ud, notice=None):
+    rej = ud.data.get("rej", {}) or {}
+    counts, members = link_category_counts(ud)
+    filters = _link_filters(rej)
+    lines = ["🔎  <b>LINK TYPES &amp; MEMBERS</b>", "━━━━━━━━━━━━━━━━━━━━", ""]
+    if notice:
+        lines += [notice, ""]
+    for kind in LINK_KINDS:
+        member_txt = ""
+        if members.get(kind):
+            member_txt = " • %s members" % _fmt_count(members[kind])
+        state = "ON" if filters.get(kind, True) else "OFF"
+        lines.append("%s  <b>%s: %d</b>%s  —  %s"
+                     % (LINK_KIND_ICONS[kind], LINK_KIND_LABELS[kind],
+                        counts[kind], member_txt, state))
+    lines += ["",
+              "📋  Approved links: <b>%d</b>  •  🚫 Excluded by filter: <b>%d</b>"
+              % (len(rej.get("approved") or []),
+                 len(rej.get("excluded_links") or [])),
+              "🕒  Last scan: %s" % _fmt_time(rej.get("last_scan_at")),
+              "",
+              "• Member counts are fetched through a logged-in Telegram "
+              "account (MTProto), not the Bot API.",
+              "• Turning a type <b>OFF</b> removes those links from Approved "
+              "(Join Cycle + Export). Turning it back <b>ON</b> restores them.",
+              "• Unknown links are links not scanned yet, or links the "
+              "scanner account could not resolve."]
+    rows = []
+    toggle_labels = {
+        "group": "👥 Groups",
+        "channel": "📢 Channels",
+        "channel_discussion": "💬 Channel+Discussion",
+        "unknown": "❔ Unknown",
+    }
+    for kind in ("group", "channel", "channel_discussion", "unknown"):
+        rows.append([InlineKeyboardButton(
+            "%s (%d): %s" % (toggle_labels[kind], counts[kind],
+                             "ON" if filters.get(kind, True) else "OFF"),
+            callback_data="linkcat_%s" % kind)])
+    rows.append([InlineKeyboardButton("🔎  Start Scan", callback_data="rejoin_scan_links"),
+                 InlineKeyboardButton("⏹  Stop Scan", callback_data="linkscan_stop")])
+    rows.append([InlineKeyboardButton("🔙  Back to Links", callback_data="rejoin_links")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
 def render_links_screen(ud, page=0, notice=None):
     rej = ud.data.get("rej", {}) or {}
     links = rej.get("approved") or []
@@ -2152,11 +2379,14 @@ def render_links_screen(ud, page=0, notice=None):
     lines = ["🔗  <b>APPROVED LINKS (%d)</b>" % total, "━━━━━━━━━━━━━━━━━━━━", ""]
     if notice:
         lines += [notice, ""]
+    if total:
+        lines += [format_link_type_summary(ud), ""]
     if not links:
         lines.append("<i>No approved links yet. Add links or import a .txt file.</i>")
     else:
         for i in range(start, end):
-            lines.append("%d. <code>%s</code>" % (i + 1, esc(links[i])))
+            lines.append("%d. %s%s" % (i + 1, esc(links[i]),
+                                       esc(_link_meta_suffix(rej, links[i]))))
         if pages > 1:
             lines += ["", "Page %d / %d" % (page + 1, pages)]
     rows = []
@@ -2176,6 +2406,8 @@ def render_links_screen(ud, page=0, notice=None):
                 rows.append(nav)
     rows.append([InlineKeyboardButton("➕  Add Links", callback_data="rejoin_send_links"),
                  InlineKeyboardButton("📂  Import File", callback_data="rejoin_import_file")])
+    rows.append([InlineKeyboardButton("🔎  Scan Links + Members", callback_data="rejoin_scan_links"),
+                 InlineKeyboardButton("📊  Link Types", callback_data="rejoin_link_types")])
     rows.append([InlineKeyboardButton("📄  Export Approved", callback_data="rejoin_export"),
                  InlineKeyboardButton("🚫  Blacklist (%d)" % len(rej.get("blacklist") or []),
                                       callback_data="rejoin_blacklist")])
@@ -2201,7 +2433,7 @@ def render_blacklist_screen(ud, page=0, notice=None):
         lines.append("<i>Blacklist is empty.</i>")
     else:
         for i in range(start, end):
-            lines.append("%d. <code>%s</code>" % (i + 1, esc(blocked[i])))
+            lines.append("%d. %s" % (i + 1, esc(blocked[i])))
         if pages > 1:
             lines += ["", "Page %d / %d" % (page + 1, pages)]
     rows = []
@@ -2237,6 +2469,7 @@ def render_stats_text(ud):
         "🔁  Round: #%d  •  📍 Next index: %d\n"
         "👥  Accounts: %d active / %d total\n"
         "📋  Approved links: %d  •  🚫 Blacklist: %d\n"
+        "🔎  Link types: %s\n"
         "🧩  Chunk size: %d  •  ⏱️ Round gap: %s\n"
         "⏭️  Next round: %s\n\n"
         "<b>Totals</b>\n"
@@ -2250,7 +2483,8 @@ def render_stats_text(ud):
         % (esc(rejoin_status_label(ud.user_id, ud)),
            int(st.get("round_no", 0) or 0), int(st.get("next_group_index", 0) or 0),
            active, total, len(rej.get("approved") or []),
-           len(rej.get("blacklist") or []), settings["chunk_size"],
+           len(rej.get("blacklist") or []),
+           esc(format_link_type_summary(ud)), settings["chunk_size"],
            _format_gap_label(settings["round_gap_minutes"]),
            esc(_next_round_text(ud.user_id, ud)),
            int(rej.get("joined_count", 0) or 0), int(rej.get("left_count", 0) or 0),
@@ -2372,10 +2606,17 @@ def help_text():
         "It is separate from join/leave delays.\n"
         "• <b>Join delay</b> and <b>Leave delay</b> apply between actions inside one account.\n"
         "• <b>Max retries</b> retries a FloodWait; the affected account waits, others continue.\n"
-        "• A verified log channel is required to start.\n\n"
+        "• A verified log channel is required to start.\n"
+        "• <b>Scan Links + Members</b> (Approved Links) classifies each link as "
+        "group, channel, or channel-with-discussion and fetches the exact "
+        "member count through a logged-in account. <b>Link Types</b> then "
+        "lets you switch a whole type OFF — those links leave Approved and "
+        "Export until switched back ON.\n\n"
         "<b>Accounts</b>\n"
         "• Add via phone + OTP (and 2FA password if enabled).\n"
-        "• Toggle accounts ON/OFF. Invalid sessions show a Re-login button.\n\n"
+        "• Toggle accounts ON/OFF. Invalid sessions show a Re-login button.\n"
+        "• <b>Manage</b> per account: set name, set bio, set/remove DP, "
+        "refresh profile — all applied on Telegram via that account.\n\n"
         "<b>Access</b>\n"
         "• Owner manages users from Settings → Authorized Users or commands:\n"
         "  <code>/adduser &lt;id&gt;</code>  <code>/removeuser &lt;id&gt;</code>  <code>/users</code>\n\n"
@@ -2423,16 +2664,21 @@ def _add_approved_links(ud, links):
     seen = set(approved)
     blacklist = list(rej.get("blacklist") or [])
     denied = list(rej.get("denied") or [])
+    excluded = list(rej.get("excluded_links") or [])
     blocked = set(blacklist)
     denied_set = set(denied)
+    excluded_set = set(excluded)
     removed_blocked = set()
     removed_denied = set()
+    removed_excluded = set()
     added = 0
     for link in links:
         if link in blocked:
             removed_blocked.add(link)
         if link in denied_set:
             removed_denied.add(link)
+        if link in excluded_set:
+            removed_excluded.add(link)
         if link not in seen:
             seen.add(link)
             approved.append(link)
@@ -2441,7 +2687,303 @@ def _add_approved_links(ud, links):
         rej["blacklist"] = [x for x in blacklist if x not in removed_blocked]
     if removed_denied:
         rej["denied"] = [x for x in denied if x not in removed_denied]
+    if removed_excluded:
+        rej["excluded_links"] = [x for x in excluded
+                                  if x not in removed_excluded]
     return added
+
+
+# ═══════════════════════════════════════════════════════════════════
+# LINK CLASSIFICATION (members + type) & TYPE FILTERS
+# ═══════════════════════════════════════════════════════════════════
+# Member counts are fetched through a logged-in Telegram *account*
+# (MTProto/Telethon), never through the Bot API: a bot token cannot see
+# member counts of groups/channels it does not administer.
+
+LINK_KINDS = ("group", "channel", "channel_discussion", "unknown")
+LINK_KIND_LABELS = {
+    "group": "Groups",
+    "channel": "Channels",
+    "channel_discussion": "Channels with discussion group",
+    "unknown": "Unknown / not scanned",
+}
+LINK_KIND_ICONS = {
+    "group": "👥",
+    "channel": "📢",
+    "channel_discussion": "💬",
+    "unknown": "❔",
+}
+
+
+def _link_filters(rej):
+    filters = rej.get("link_filters")
+    if not isinstance(filters, dict):
+        filters = {}
+        rej["link_filters"] = filters
+    for kind in LINK_KINDS:
+        filters[kind] = bool(filters.get(kind, True))
+    return filters
+
+
+def _link_meta(rej):
+    meta = rej.get("link_meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        rej["link_meta"] = meta
+    return meta
+
+
+def _link_kind(rej, link):
+    info = _link_meta(rej).get(link)
+    if isinstance(info, dict) and info.get("kind") in LINK_KINDS:
+        return info["kind"]
+    return "unknown"
+
+
+def _fmt_count(number):
+    try:
+        number = int(number or 0)
+    except Exception:
+        return "0"
+    if number >= 1000000:
+        return "%.1fM" % (number / 1000000.0)
+    if number >= 1000:
+        return "%.1fk" % (number / 1000.0)
+    return str(number)
+
+
+def link_category_counts(ud):
+    """Return (counts, member_totals) per link kind for approved links."""
+    rej = (ud.data.get("rej") or {})
+    counts = {kind: 0 for kind in LINK_KINDS}
+    members = {kind: 0 for kind in LINK_KINDS}
+    meta = _link_meta(rej)
+    for link in rej.get("approved") or []:
+        kind = _link_kind(rej, link)
+        counts[kind] += 1
+        info = meta.get(link) if isinstance(meta.get(link), dict) else {}
+        value = info.get("members")
+        if isinstance(value, int) and value >= 0:
+            members[kind] += value
+    return counts, members
+
+
+def format_link_type_summary(ud):
+    rej = (ud.data.get("rej") or {})
+    counts, members = link_category_counts(ud)
+    total_members = sum(members.values())
+    text = ("👥 Groups: %d • 📢 Channels: %d • 💬 Channel+Discussion: %d "
+            "• ❔ Unknown: %d" % (counts["group"], counts["channel"],
+                                  counts["channel_discussion"],
+                                  counts["unknown"]))
+    if total_members:
+        text += " • 👤 Members (scanned): %s" % _fmt_count(total_members)
+    excluded = len(rej.get("excluded_links") or [])
+    if excluded:
+        text += " • 🚫 Excluded: %d" % excluded
+    return text
+
+
+def _apply_link_filter(ud, kind, enabled):
+    """Move links of *kind* between approved and excluded pools.
+
+    Turning a type OFF removes its links from Approved (so Join Cycle and
+    Export no longer include them); turning it back ON restores them.
+    """
+    rej = ud.data.setdefault("rej", {})
+    approved = list(rej.get("approved") or [])
+    excluded = list(rej.get("excluded_links") or [])
+    if not enabled:
+        moving = [link for link in approved if _link_kind(rej, link) == kind]
+        rej["approved"] = [link for link in approved
+                            if _link_kind(rej, link) != kind]
+        seen = set(excluded)
+        for link in moving:
+            if link not in seen:
+                seen.add(link)
+                excluded.append(link)
+        rej["excluded_links"] = excluded
+        return len(moving)
+    moving = [link for link in excluded if _link_kind(rej, link) == kind]
+    rej["excluded_links"] = [link for link in excluded
+                              if _link_kind(rej, link) != kind]
+    seen = set(rej["approved"])
+    for link in moving:
+        if link not in seen:
+            seen.add(link)
+            rej["approved"].append(link)
+    return len(moving)
+
+
+def _meta_from_entity_attrs(entity, meta):
+    meta["title"] = (getattr(entity, "title", "") or
+                     getattr(entity, "username", "") or "")
+    return meta
+
+
+async def _fill_meta_from_entity(client, entity, meta):
+    _meta_from_entity_attrs(entity, meta)
+    members = getattr(entity, "participants_count", None)
+    linked_chat_id = None
+    try:
+        if type(entity).__name__ == "Chat":
+            full = await client(GetFullChatRequest(entity.id))
+            members = full.full_chat.participants_count
+        else:
+            full = await client(GetFullChannelRequest(entity))
+            members = full.full_chat.participants_count
+            linked_chat_id = getattr(full.full_chat, "linked_chat_id", None)
+    except FloodWaitError:
+        raise
+    except Exception:
+        pass  # fall back to the count carried by the entity itself
+    if isinstance(members, int) and members >= 0:
+        meta["members"] = members
+    if getattr(entity, "broadcast", None):
+        meta["kind"] = "channel_discussion" if linked_chat_id else "channel"
+    elif getattr(entity, "megagroup", None) or type(entity).__name__ == "Chat":
+        meta["kind"] = "group"
+    else:
+        meta["kind"] = "unknown"
+    return meta
+
+
+async def classify_link_with_client(client, link):
+    """Classify one link (group/channel/discussion) + exact member count."""
+    meta = {"kind": "unknown", "members": None, "title": "",
+            "status": "ok", "error": ""}
+    try:
+        if "t.me/+" in link or "joinchat" in link:
+            invite_hash = link.rstrip("/").split("/")[-1].replace("+", "")
+            inv = await client(CheckChatInviteRequest(invite_hash))
+            if isinstance(inv, ChatInviteAlready):
+                await _fill_meta_from_entity(client, inv.chat, meta)
+            else:
+                meta["title"] = getattr(inv, "title", "") or ""
+                count = getattr(inv, "participants_count", None)
+                if isinstance(count, int) and count >= 0:
+                    meta["members"] = count
+                if getattr(inv, "broadcast", None):
+                    meta["kind"] = "channel"
+                elif getattr(inv, "megagroup", None):
+                    meta["kind"] = "group"
+            return meta
+        entity = await client.get_entity(link)
+        await _fill_meta_from_entity(client, entity, meta)
+        return meta
+    except FloodWaitError:
+        raise
+    except Exception as e:
+        meta["status"] = "error"
+        meta["error"] = type(e).__name__
+        meta["kind"] = "unknown"
+        return meta
+
+
+async def run_link_scan(uid, ud, bot=None, client_factory=None, sleeper=None):
+    """Scan every approved link once through ONE logged-in account.
+
+    Stores kind + exact participants_count in ``link_meta`` and then
+    applies the type filters (OFF types move to the excluded pool).
+    Returns a summary dict; progress is saved every 20 links.
+    """
+    rej = ud.data.setdefault("rej", {})
+    sleeper = sleeper or asyncio.sleep
+    phone = get_active_phone(ud)
+    result = {"scanned": 0, "failed": 0, "stopped": False,
+              "error": "", "counts": {}, "members": {}}
+    if not phone:
+        result["error"] = "No active account with a saved session. Add/login an account first."
+        return result
+    factory = client_factory or get_client
+    try:
+        client = await factory(phone, ud)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        result["error"] = "Could not connect account: %s" % _short_err(e, 120)
+        return result
+    if not client:
+        result["error"] = "Account session is invalid — re-login it from Accounts."
+        return result
+    meta = _link_meta(rej)
+    links = list(rej.get("approved") or [])
+    try:
+        for index, link in enumerate(links):
+            if rej.get("link_scan_stop"):
+                result["stopped"] = True
+                break
+            try:
+                info = await classify_link_with_client(client, link)
+            except FloodWaitError as e:
+                meta[link] = {"kind": "unknown", "members": None, "title": "",
+                              "status": "error", "error": "flood",
+                              "checked_at": utc_now_iso()}
+                result["error"] = ("Telegram FloodWait %ss — scan stopped, "
+                                   "progress saved." % int(
+                                       getattr(e, "seconds", 0) or 0))
+                result["stopped"] = True
+                break
+            info["checked_at"] = utc_now_iso()
+            meta[link] = info
+            result["scanned"] += 1
+            if info.get("status") == "error":
+                result["failed"] += 1
+            if result["scanned"] % 20 == 0:
+                ud.save()
+            if index < len(links) - 1:
+                await sleeper(1)
+    finally:
+        try:
+            disc = getattr(client, "disconnect", None)
+            if callable(disc):
+                res = disc()
+                if hasattr(res, "__await__"):
+                    await res
+        except Exception:
+            pass
+    filters = _link_filters(rej)
+    for kind in LINK_KINDS:
+        if not filters.get(kind, True):
+            _apply_link_filter(ud, kind, False)
+    rej["last_scan_at"] = utc_now_iso()
+    rej["link_scan_stop"] = False
+    ud.save()
+    counts, members = link_category_counts(ud)
+    result["counts"] = counts
+    result["members"] = members
+    log_activity(uid, "Link scan finished: %d scanned, %d failed, %s"
+                 % (result["scanned"], result["failed"],
+                    format_link_type_summary(ud)))
+    if bot is not None and not result["error"]:
+        try:
+            await bot.send_message(
+                chat_id=uid,
+                text=("🔎  <b>Link scan finished</b>\n"
+                      "━━━━━━━━━━━━━━━━━━━━\n"
+                      "%s\n"
+                      "Scanned: %d • Failed: %d • Open "
+                      "<b>Approved Links → Link Types</b> to toggle types."
+                      % (esc(format_link_type_summary(ud)),
+                         result["scanned"], result["failed"])),
+                parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.debug("Link scan summary send failed: %s", e)
+    return result
+
+
+async def _link_scan_background(uid, ud, bot):
+    try:
+        await run_link_scan(uid, ud, bot=bot)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning("Link scan task failed for %s: %s", uid, e)
+    finally:
+        tasks = active_tasks.get(uid) or {}
+        current = asyncio.current_task()
+        if tasks.get("linkscan") is current:
+            tasks.pop("linkscan", None)
 
 # ═══════════════════════════════════════════════════════════════════
 # CALLBACKS & SCREEN FLOWS
@@ -2623,6 +3165,107 @@ async def button_handler(update, context):
                                 "<code>%s</code>" % esc(str(e)[:160]),
                                 accounts_menu(ud))
                     await answer("Re-login failed.", alert=True)
+
+        # ── Account profile management ────────────────────────────
+        elif data.startswith("accm_"):
+            phone = data[len("accm_"):]
+            if phone not in (ud.data.get("acc") or {}):
+                await _edit(query, render_accounts_text(ud), accounts_menu(ud))
+                await answer("Account not found.", alert=True)
+            else:
+                await _edit(query, render_account_manage_text(ud, phone),
+                            account_manage_menu(phone))
+
+        elif data.startswith("accname_"):
+            phone = data[len("accname_"):]
+            context.user_data["_state"] = ACC_NAME
+            context.user_data["_temp"] = {"phone": phone}
+            await _edit(query,
+                        "✏️  <b>SET ACCOUNT NAME</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "Send the new first name (add last name after a space "
+                        "if you want one):\n"
+                        "<code>NewName LastName</code>",
+                        _cancel_markup("accm_%s" % phone))
+
+        elif data.startswith("accbio_"):
+            phone = data[len("accbio_"):]
+            context.user_data["_state"] = ACC_BIO
+            context.user_data["_temp"] = {"phone": phone}
+            await _edit(query,
+                        "📝  <b>SET ACCOUNT BIO</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "Send the new bio/about text for this account:",
+                        _cancel_markup("accm_%s" % phone))
+
+        elif data.startswith("accphoto_"):
+            phone = data[len("accphoto_"):]
+            context.user_data["_state"] = ACC_PHOTO
+            context.user_data["_temp"] = {"phone": phone}
+            await _edit(query,
+                        "🖼️  <b>SET PROFILE PHOTO (DP)</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "Send a photo (or an image file). It will become "
+                        "this account's profile photo on Telegram.",
+                        _cancel_markup("accm_%s" % phone))
+
+        elif data.startswith("accrefresh_"):
+            phone = data[len("accrefresh_"):]
+            try:
+                await _refresh_account_profile(phone, ud)
+                await _edit(query,
+                            render_account_manage_text(
+                                ud, phone,
+                                notice="✅  <b>Profile refreshed from Telegram.</b>"),
+                            account_manage_menu(phone))
+                await answer("Profile refreshed.")
+                log_activity(uid, "Refreshed profile for %s" % phone)
+            except Exception as e:
+                await _edit(query,
+                            render_account_manage_text(
+                                ud, phone,
+                                notice="❌  <b>Refresh failed:</b> <code>%s</code>"
+                                % esc(_short_err(e, 140))),
+                            account_manage_menu(phone))
+                await answer("Refresh failed.", alert=True)
+
+        elif data.startswith("accdeldp_"):
+            phone = data[len("accdeldp_"):]
+            accs = ud.data.get("acc") or {}
+            info = accs.get(phone) if isinstance(accs.get(phone), dict) else {}
+
+            async def _remove_dp(client):
+                me = await client.get_me()
+                photos = await client(GetUserPhotosRequest(
+                    user_id=me, offset=0, max_id=0, limit=1))
+                items = list(getattr(photos, "photos", []) or [])
+                if not items:
+                    return False
+                await client(DeletePhotosRequest(items[:1]))
+                return True
+
+            try:
+                removed = await _run_with_account(phone, ud, _remove_dp)
+                info["has_photo"] = False
+                ud.save()
+                await _edit(query,
+                            render_account_manage_text(
+                                ud, phone,
+                                notice=("✅  <b>Profile photo removed.</b>"
+                                        if removed else
+                                        "ℹ️  <b>No profile photo found.</b>")),
+                            account_manage_menu(phone))
+                await answer("Profile photo removed." if removed
+                             else "No profile photo found.")
+                log_activity(uid, "Removed DP for %s" % phone)
+            except Exception as e:
+                await _edit(query,
+                            render_account_manage_text(
+                                ud, phone,
+                                notice="❌  <b>Could not remove DP:</b> <code>%s</code>"
+                                % esc(_short_err(e, 140))),
+                            account_manage_menu(phone))
+                await answer("Could not remove DP.", alert=True)
 
         # ── Join Cycle controls ───────────────────────────────────
         elif data == "rejoin_start":
@@ -2833,6 +3476,77 @@ async def button_handler(update, context):
                     await answer("Log channel test failed.", alert=True)
 
         # ── Approved links & blacklist ────────────────────────────
+        elif data == "rejoin_link_types":
+            txt, kb = render_link_scan_screen(ud)
+            await _edit(query, txt, kb)
+
+        elif data.startswith("linkcat_"):
+            kind = data[len("linkcat_"):]
+            if kind not in LINK_KINDS:
+                await answer("Unknown link type.", alert=True)
+            else:
+                filters = _link_filters(rej)
+                new_state = not bool(filters.get(kind, True))
+                filters[kind] = new_state
+                moved = _apply_link_filter(ud, kind, new_state)
+                ud.save()
+                label = LINK_KIND_LABELS[kind]
+                if new_state:
+                    notice = ("✅  <b>%s ON</b> — %d link(s) restored to Approved."
+                              % (esc(label), moved))
+                else:
+                    notice = ("🚫  <b>%s OFF</b> — %d link(s) removed from "
+                              "Approved (Join Cycle + Export)." % (esc(label), moved))
+                log_activity(uid, "Link type %s: %s (%d links)"
+                             % (kind, "ON" if new_state else "OFF", moved))
+                txt, kb = render_link_scan_screen(ud, notice=notice)
+                await _edit(query, txt, kb)
+                await answer("%s %s" % (label, "ON" if new_state else "OFF"))
+
+        elif data == "rejoin_scan_links":
+            if task_alive(uid, "linkscan"):
+                txt, kb = render_link_scan_screen(
+                    ud, notice="ℹ️  <b>A link scan is already running.</b> "
+                               "Stop it there or wait for it to finish.")
+                await _edit(query, txt, kb)
+                await answer("Scan already running.", alert=True)
+            elif not get_active_phone(ud):
+                txt, kb = render_link_scan_screen(
+                    ud, notice="❌  <b>No active account with a saved session.</b> "
+                               "Add/login an account first — member counts are "
+                               "fetched through a logged-in account, not the bot.")
+                await _edit(query, txt, kb)
+                await answer("No active account for scanning.", alert=True)
+            elif not (rej.get("approved") or []):
+                txt, kb = render_link_scan_screen(
+                    ud, notice="ℹ️  <b>No approved links to scan.</b> "
+                               "Import a .txt file first.")
+                await _edit(query, txt, kb)
+                await answer("No approved links.", alert=True)
+            else:
+                rej["link_scan_stop"] = False
+                ud.save()
+                task = asyncio.create_task(_link_scan_background(uid, ud, context.bot))
+                active_tasks.setdefault(uid, {})["linkscan"] = task
+                txt, kb = render_link_scan_screen(
+                    ud, notice="🔎  <b>Scan started.</b> Checking every approved "
+                               "link through one account — this can take a "
+                               "while for large lists. You will get a DM when "
+                               "it finishes.")
+                await _edit(query, txt, kb)
+                await answer("Link scan started.")
+                log_activity(uid, "Link scan started (%d links)"
+                             % len(rej.get("approved") or []))
+
+        elif data == "linkscan_stop":
+            rej["link_scan_stop"] = True
+            ud.save()
+            txt, kb = render_link_scan_screen(
+                ud, notice="⏹  <b>Stop requested.</b> The scan will stop "
+                           "after the current link and save progress.")
+            await _edit(query, txt, kb)
+            await answer("Scan stop requested.")
+
         elif data == "rejoin_links":
             context.user_data["links_page"] = 0
             txt, kb = render_links_screen(ud, 0)
@@ -2913,6 +3627,7 @@ async def button_handler(update, context):
         elif data == "rejoin_clear_links":
             rej["approved"] = []
             rej["denied"] = []
+            rej["excluded_links"] = []
             ud.save()
             context.user_data["links_page"] = 0
             log_activity(uid, "Cleared approved links")
@@ -3186,7 +3901,7 @@ async def message_handler(update, context):
     ud = get_user_data(uid)
     state = context.user_data.get("_state") if context.user_data else None
     msg = (message.text or message.caption or "").strip()
-    if not msg and not message.document:
+    if not msg and not message.document and not getattr(message, "photo", None):
         return None
 
     def keep(next_state):
@@ -3458,6 +4173,122 @@ async def message_handler(update, context):
                     % esc(normalized), log_settings_menu(ud))
         return None
 
+    # ── Account profile: name / bio / photo ───────────────────────
+    if state in (ACC_NAME, ACC_BIO, ACC_PHOTO):
+        temp = context.user_data.get("_temp") or {}
+        phone = temp.get("phone")
+        accs = ud.data.get("acc") or {}
+        info = accs.get(phone) if isinstance(accs.get(phone), dict) else None
+        if not phone or info is None:
+            done()
+            await reply("❌  <b>Account not found.</b> Open Accounts → Manage first.",
+                        accounts_menu(ud))
+            return None
+        back_markup = account_manage_menu(phone)
+        if state == ACC_NAME:
+            new_name = msg.strip()
+            if not new_name:
+                await reply("✏️  Send the new name as text, or /cancel.",
+                            _cancel_markup("accm_%s" % phone))
+                return keep(ACC_NAME)
+            parts = new_name.split(None, 1)
+            first_name = parts[0][:64]
+            last_name = parts[1][:64] if len(parts) > 1 else ""
+
+            async def _set_name(client):
+                await client(UpdateProfileRequest(
+                    first_name=first_name, last_name=last_name))
+
+            try:
+                await _run_with_account(phone, ud, _set_name)
+            except Exception as e:
+                await reply("❌  <b>Could not set name:</b> <code>%s</code>\n"
+                            "Try again or /cancel." % esc(_short_err(e, 140)),
+                            _cancel_markup("accm_%s" % phone))
+                return keep(ACC_NAME)
+            info["name"] = ("%s %s" % (first_name, last_name)).strip()
+            ud.save()
+            log_activity(uid, "Set name for %s" % phone)
+            done()
+            await reply(render_account_manage_text(
+                ud, phone, notice="✅  <b>Name updated on Telegram.</b>"),
+                back_markup)
+            return None
+        if state == ACC_BIO:
+            new_bio = msg.strip()
+            if not new_bio:
+                await reply("📝  Send the bio text, or /cancel.",
+                            _cancel_markup("accm_%s" % phone))
+                return keep(ACC_BIO)
+            if len(new_bio) > 140:
+                await reply("❌  <b>Bio is too long</b> (%d characters, max 140)."
+                            % len(new_bio),
+                            _cancel_markup("accm_%s" % phone))
+                return keep(ACC_BIO)
+
+            async def _set_bio(client):
+                await client(UpdateProfileRequest(about=new_bio))
+
+            try:
+                await _run_with_account(phone, ud, _set_bio)
+            except Exception as e:
+                await reply("❌  <b>Could not set bio:</b> <code>%s</code>\n"
+                            "Telegram may reject it for length/format. Try again or /cancel."
+                            % esc(_short_err(e, 140)),
+                            _cancel_markup("accm_%s" % phone))
+                return keep(ACC_BIO)
+            info["bio"] = new_bio
+            ud.save()
+            log_activity(uid, "Set bio for %s" % phone)
+            done()
+            await reply(render_account_manage_text(
+                ud, phone, notice="✅  <b>Bio updated on Telegram.</b>"),
+                back_markup)
+            return None
+        # ACC_PHOTO
+        raw_photo = None
+        try:
+            photos = getattr(message, "photo", None) or []
+            if photos:
+                tg_file = await photos[-1].get_file()
+                raw_photo = bytes(await tg_file.download_as_bytearray())
+            elif message.document:
+                mime = (getattr(message.document, "mime_type", "") or "").lower()
+                fname = (getattr(message.document, "file_name", "") or "").lower()
+                if mime.startswith("image/") or fname.endswith(
+                        (".jpg", ".jpeg", ".png", ".webp")):
+                    tg_file = await message.document.get_file()
+                    raw_photo = bytes(await tg_file.download_as_bytearray())
+        except Exception as e:
+            await reply("❌  <b>Could not read the photo:</b> <code>%s</code>"
+                        % esc(_short_err(e, 140)),
+                        _cancel_markup("accm_%s" % phone))
+            return keep(ACC_PHOTO)
+        if not raw_photo:
+            await reply("🖼️  Please send a <b>photo</b> (or an image file), or /cancel.",
+                        _cancel_markup("accm_%s" % phone))
+            return keep(ACC_PHOTO)
+
+        async def _set_photo(client):
+            uploaded = await client.upload_file(io.BytesIO(raw_photo))
+            await client(UploadProfilePhotoRequest(uploaded))
+
+        try:
+            await _run_with_account(phone, ud, _set_photo)
+        except Exception as e:
+            await reply("❌  <b>Could not set DP:</b> <code>%s</code>\n"
+                        "Try another image or /cancel." % esc(_short_err(e, 140)),
+                        _cancel_markup("accm_%s" % phone))
+            return keep(ACC_PHOTO)
+        info["has_photo"] = True
+        ud.save()
+        log_activity(uid, "Set DP for %s" % phone)
+        done()
+        await reply(render_account_manage_text(
+            ud, phone, notice="✅  <b>Profile photo updated on Telegram.</b>"),
+            back_markup)
+        return None
+
     # ── Links: manual text input ─────────────────────────────────
     if state == SEND_LINKS:
         raw = message.text or message.caption or ""
@@ -3496,7 +4327,10 @@ async def message_handler(update, context):
         return None
 
     # ── Links: file import ───────────────────────────────────────
-    if state == WAIT_FILE:
+    # A plain .txt document is accepted even outside the import state, so
+    # sending the file can never be silently ignored because a state expired.
+    if state == WAIT_FILE or (state is None and message.document
+                               and _is_text_link_document(message.document)):
         if not message.document:
             await reply("📂  Please upload a <code>.txt</code> file with links, "
                         "or /cancel.", _cancel_markup("rejoin_links"))
@@ -3510,16 +4344,28 @@ async def message_handler(update, context):
         try:
             tg_file = await message.document.get_file()
             raw_bytes = await tg_file.download_as_bytearray()
-            text = bytes(raw_bytes).decode("utf-8", errors="ignore")
+            text = decode_link_file(raw_bytes)
         except Exception as e:
             await reply("❌  <b>Could not read the file.</b>\n<code>%s</code>"
                         % esc(_short_err(e, 140)), _cancel_markup("rejoin_links"))
             return keep(WAIT_FILE)
         links = normalize_link(text)
         if not links:
-            await reply("❌  <b>No valid links found in the file.</b>\n"
-                        "Upload another <code>.txt</code> file or /cancel.",
-                        _cancel_markup("rejoin_links"))
+            mentions = (text.lower().count("t.me")
+                        + text.lower().count("telegram.me"))
+            await reply(
+                "❌  <b>No valid links found in the file.</b>\n"
+                "Scanned %d characters, found %d <code>t.me</code> mention(s).\n\n"
+                "Upload a plain <code>.txt</code> file with one joinable link "
+                "per line, for example:\n"
+                "<code>https://t.me/groupname</code>\n"
+                "<code>https://t.me/+invitehash</code>\n"
+                "<code>@groupname</code>\n\n"
+                "A PDF renamed to .txt, a scanned/image file, or text without "
+                "Telegram links will land here. Extract the text first, or "
+                "/cancel."
+                % (len(text), mentions),
+                _cancel_markup("rejoin_links"))
             return keep(WAIT_FILE)
         added = _add_approved_links(ud, links)
         ud.save()
@@ -3527,7 +4373,10 @@ async def message_handler(update, context):
         total = len((ud.data.get("rej") or {}).get("approved") or [])
         if added:
             notice = ("✅  <b>Imported %d link(s), added %d new.</b>\n"
-                      "Total approved: <b>%d</b>." % (len(links), added, total))
+                      "Total approved: <b>%d</b>.\n"
+                      "Tip: open <b>Scan Links + Members</b> to classify "
+                      "groups/channels and fetch exact member counts."
+                      % (len(links), added, total))
             log_activity(uid, "Imported %d links (added %d, total %d)"
                          % (len(links), added, total))
         else:
@@ -4055,6 +4904,7 @@ def main():
     app.add_handler(CommandHandler("storage", storage_cmd))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_handler))
+    app.add_handler(MessageHandler(filters.PHOTO, message_handler))
     app.add_handler(MessageHandler(filters.Document.ALL, message_handler))
 
     logger.info("Join Cycle bot started.")

@@ -137,9 +137,19 @@ class FakeClient:
         self.joined = set()
         self.calls = []
         self.disconnected = 0
+        self.profile_updates = []
+        self.uploaded = []
 
     async def disconnect(self):
         self.disconnected += 1
+
+    async def get_me(self):
+        return types.SimpleNamespace(first_name="Test", last_name="User",
+                                     username="testuser", photo=object())
+
+    async def upload_file(self, file):
+        self.uploaded.append(file)
+        return "uploaded-file"
 
     async def get_entity(self, link):
         self.calls.append(("entity", link))
@@ -153,6 +163,8 @@ class FakeClient:
                     res = await res
             if isinstance(res, Exception):
                 raise res
+            if res is not None and not isinstance(res, bool):
+                return res
             self.world.record(self.phone, "entity", link, "ok")
             return FakeEntity(link)
         except Exception as e:
@@ -172,6 +184,20 @@ class FakeClient:
         raise AssertionError("Unexpected request: %s" % name)
 
     async def __call__(self, request):
+        req_name = type(request).__name__
+        if req_name in ("UpdateProfileRequest", "UploadProfilePhotoRequest",
+                        "DeletePhotosRequest"):
+            self.profile_updates.append(request)
+            return True
+        if req_name == "GetUserPhotosRequest":
+            return types.SimpleNamespace(
+                photos=[types.SimpleNamespace(id=1)])
+        if req_name == "GetFullUserRequest":
+            return types.SimpleNamespace(
+                full_user=types.SimpleNamespace(about="fake bio"))
+        if req_name in ("GetFullChannelRequest", "GetFullChatRequest"):
+            return types.SimpleNamespace(full_chat=types.SimpleNamespace(
+                participants_count=0, linked_chat_id=None))
         kind, link = self._req_kind(request)
         action = {
             "JoinChannelRequest": "join",
@@ -1072,9 +1098,12 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://t.me/GroupOne", parsed)
         self.assertIn("https://t.me/+AbCdEf1234", parsed)
         self.assertIn("https://t.me/Channel_XY", parsed)
-        self.assertNotIn("https://t.me/c/1234567890", parsed)
+        self.assertIn("https://t.me/c/1234567890", parsed)
         self.assertEqual(bot.normalize_link("no links here"), [])
-        self.assertEqual(bot.normalize_link("https://t.me/c/1234567890"), [])
+        self.assertEqual(bot.normalize_link("https://t.me/c/1234567890/77"),
+                         ["https://t.me/c/1234567890"])
+        self.assertEqual(bot.normalize_link("https://t.me/ab1"),
+                         ["https://t.me/ab1"])
         self.assertEqual(bot.normalize_link("https://telegram.me/GroupOne"),
                          ["https://t.me/GroupOne"])
         self.assertEqual(bot.normalize_link("https://telegram.dog/GroupOne"),
@@ -1553,7 +1582,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Page 1 / 76", screen)
             self.assertEqual(dead_calls, [])
 
-            # file import normalizes all supported link forms and ignores private c/ links
+            # file import normalizes all supported link forms, including private c/ links
             class Doc2(Doc):
                 async def get_file(self):
                     class F:
@@ -1575,9 +1604,9 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://t.me/FileGroup", approved)
             self.assertIn("https://t.me/+NewHash", approved)
             self.assertEqual(approved.count("https://t.me/FileGroup"), 1)
-            self.assertNotIn("https://t.me/c/12345", approved)
-            self.assertIn("Imported 3 link(s), added 2 new", upd3.message.replies[-1][0])
-            self.assertEqual(len(approved), 605)
+            self.assertIn("https://t.me/c/12345", approved)
+            self.assertIn("Imported 4 link(s), added 3 new", upd3.message.replies[-1][0])
+            self.assertEqual(len(approved), 606)
             self.assertEqual(dead_calls, [])
         finally:
             bot.get_client = orig_get_client
@@ -1940,7 +1969,230 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(chunk.startswith("<b>"))
             self.assertTrue(chunk.endswith("</b>"))
 
-    # ── 25. Cancel command / no legacy scope / original file untouched ──
+    # ── 25. Link scan: classify + exact members + type filter toggle ──
+    async def test_link_scan_classifies_members_and_filter_toggle(self):
+        uid = bot.OWNER_ID
+        links = ["https://t.me/groupone", "https://t.me/chanone",
+                 "https://t.me/discchan", "https://t.me/+InviteGroup1"]
+        ud = make_ud(["+91111"], links, uid=uid)
+        bot.USER_DATA_CACHE[uid] = ud
+
+        class ScanClient:
+            def __init__(self):
+                self.disconnected = 0
+                self.entities = {
+                    "https://t.me/groupone": types.SimpleNamespace(
+                        title="Group One", broadcast=False, megagroup=True,
+                        participants_count=None),
+                    "https://t.me/chanone": types.SimpleNamespace(
+                        title="Chan One", broadcast=True, megagroup=False,
+                        participants_count=None),
+                    "https://t.me/discchan": types.SimpleNamespace(
+                        title="Disc Chan", broadcast=True, megagroup=False,
+                        participants_count=None),
+                    "https://t.me/+InviteGroup1": types.SimpleNamespace(
+                        title="Invite Group", broadcast=False, megagroup=True,
+                        participants_count=None),
+                }
+
+            async def get_entity(self, link):
+                return self.entities[link]
+
+            async def __call__(self, request):
+                name = type(request).__name__
+                if name == "CheckChatInviteRequest":
+                    return ChatInviteAlready(
+                        self.entities["https://t.me/+InviteGroup1"])
+                if name == "GetFullChannelRequest":
+                    ent = request.channel
+                    counts = {"Group One": 1500, "Chan One": 2500,
+                              "Disc Chan": 900, "Invite Group": 42}
+                    linked = 777 if ent.title == "Disc Chan" else None
+                    return types.SimpleNamespace(full_chat=types.SimpleNamespace(
+                        participants_count=counts[ent.title],
+                        linked_chat_id=linked))
+                raise AssertionError(name)
+
+            async def disconnect(self):
+                self.disconnected += 1
+
+        client = ScanClient()
+
+        async def factory(phone, ud_):
+            return client
+
+        async def no_sleep(seconds):
+            return None
+
+        try:
+            res = await bot.run_link_scan(uid, ud, bot=None,
+                                          client_factory=factory,
+                                          sleeper=no_sleep)
+            self.assertEqual(res["error"], "")
+            self.assertEqual(res["scanned"], 4)
+            self.assertEqual(res["failed"], 0)
+            meta = ud.data["rej"]["link_meta"]
+            self.assertEqual(meta["https://t.me/groupone"]["kind"], "group")
+            self.assertEqual(meta["https://t.me/groupone"]["members"], 1500)
+            self.assertEqual(meta["https://t.me/chanone"]["kind"], "channel")
+            self.assertEqual(meta["https://t.me/discchan"]["kind"],
+                             "channel_discussion")
+            self.assertEqual(meta["https://t.me/+InviteGroup1"]["kind"], "group")
+            self.assertEqual(meta["https://t.me/+InviteGroup1"]["members"], 42)
+            counts, members = bot.link_category_counts(ud)
+            self.assertEqual(counts, {"group": 2, "channel": 1,
+                                      "channel_discussion": 1, "unknown": 0})
+            self.assertEqual(members["group"], 1542)
+            self.assertIn("Groups: 2", bot.format_link_type_summary(ud))
+            self.assertTrue(ud.data["rej"]["last_scan_at"])
+            screen, kb = bot.render_link_scan_screen(ud)
+            self.assertIn("LINK TYPES", screen)
+            self.assertIn("rejoin_scan_links", all_callbacks(kb))
+            self.assertIn("linkcat_channel", all_callbacks(kb))
+
+            # Channels OFF: link leaves Approved (and therefore Export)
+            q, _ctx = await press(uid, "linkcat_channel")
+            self.assertNotIn("https://t.me/chanone", ud.data["rej"]["approved"])
+            self.assertIn("https://t.me/chanone",
+                          ud.data["rej"]["excluded_links"])
+            self.assertFalse(ud.data["rej"]["link_filters"]["channel"])
+            exported = "\n".join(ud.data["rej"]["approved"])
+            self.assertNotIn("chanone", exported)
+
+            # Channels back ON: link restored to Approved
+            q, _ctx = await press(uid, "linkcat_channel")
+            self.assertIn("https://t.me/chanone", ud.data["rej"]["approved"])
+            self.assertTrue(ud.data["rej"]["link_filters"]["channel"])
+        finally:
+            bot.USER_DATA_CACHE.pop(uid, None)
+
+    # ── 26. Account profile management (name/bio/DP/refresh/delete) ──
+    async def test_account_profile_management(self):
+        uid = bot.OWNER_ID
+        phone = "+911112223333"
+        ud = make_ud([phone], [], uid=uid)
+        bot.USER_DATA_CACHE[uid] = ud
+        world = World()
+        orig_get_client = bot.get_client
+
+        async def factory(ph, ud_):
+            return world.get_client(ph)
+
+        bot.get_client = factory
+        client = world.get_client(phone)
+
+        class FakeDownload:
+            async def download_as_bytearray(self):
+                return bytearray(b"\xff\xd8fake-jpeg-bytes")
+
+        class FakePhoto:
+            async def get_file(self):
+                return FakeDownload()
+
+        try:
+            q, ctx = await press(uid, "accm_%s" % phone)
+            manage_text = q.edits[-1][0]
+            self.assertIn("MANAGE ACCOUNT", manage_text)
+            self.assertIn(phone, manage_text)
+            self.assertIn("accname_%s" % phone,
+                          all_callbacks(q.edits[-1][1]["reply_markup"]))
+
+            # Set name
+            q, ctx = await press(uid, "accname_%s" % phone, ctx=ctx)
+            upd = FakeMessageUpdate(uid, "Newname Surname")
+            await bot.message_handler(upd, ctx)
+            self.assertIsNone(ctx.user_data["_state"])
+            self.assertEqual(ud.data["acc"][phone]["name"], "Newname Surname")
+            name_reqs = [r for r in client.profile_updates
+                         if type(r).__name__ == "UpdateProfileRequest"]
+            self.assertEqual(name_reqs[-1].first_name, "Newname")
+            self.assertEqual(name_reqs[-1].last_name, "Surname")
+
+            # Set bio
+            q, ctx = await press(uid, "accbio_%s" % phone, ctx=ctx)
+            upd = FakeMessageUpdate(uid, "hello bio")
+            await bot.message_handler(upd, ctx)
+            self.assertEqual(ud.data["acc"][phone]["bio"], "hello bio")
+            bio_reqs = [r for r in client.profile_updates
+                        if type(r).__name__ == "UpdateProfileRequest"]
+            self.assertEqual(bio_reqs[-1].about, "hello bio")
+
+            # Set DP via photo message
+            q, ctx = await press(uid, "accphoto_%s" % phone, ctx=ctx)
+            upd = FakeMessageUpdate(uid, "")
+            upd.message.photo = [FakePhoto()]
+            await bot.message_handler(upd, ctx)
+            self.assertIsNone(ctx.user_data["_state"])
+            self.assertTrue(ud.data["acc"][phone]["has_photo"])
+            self.assertTrue(client.uploaded)
+            self.assertTrue(any(
+                type(r).__name__ == "UploadProfilePhotoRequest"
+                for r in client.profile_updates))
+
+            # Refresh profile from Telegram
+            q, ctx = await press(uid, "accrefresh_%s" % phone, ctx=ctx)
+            info = ud.data["acc"][phone]
+            self.assertEqual(info["name"], "Test User")
+            self.assertEqual(info["username"], "testuser")
+            self.assertEqual(info["bio"], "fake bio")
+
+            # Remove DP
+            q, ctx = await press(uid, "accdeldp_%s" % phone, ctx=ctx)
+            self.assertFalse(ud.data["acc"][phone]["has_photo"])
+            self.assertTrue(any(
+                type(r).__name__ == "DeletePhotosRequest"
+                for r in client.profile_updates))
+        finally:
+            bot.get_client = orig_get_client
+            bot.USER_DATA_CACHE.pop(uid, None)
+
+    # ── 27. Robust link-file import (encodings, invisible chars, auto .txt) ──
+    async def test_link_import_robust_formats(self):
+        uid = bot.OWNER_ID
+        parsed = bot.normalize_link(
+            "https://t.me/\u200bgroupone https://t.me/c/999888777/12 "
+            "https://t.me/ab1")
+        self.assertIn("https://t.me/groupone", parsed)
+        self.assertIn("https://t.me/c/999888777", parsed)
+        self.assertIn("https://t.me/ab1", parsed)
+
+        raw16 = "https://t.me/utfgroup\nhttps://t.me/+UtfInvite1".encode("utf-16")
+        self.assertEqual(bot.normalize_link(bot.decode_link_file(raw16)),
+                         ["https://t.me/utfgroup", "https://t.me/+UtfInvite1"])
+        raw_bin = b"\x00\x01noise https://t.me/bingroup \xff\xfe tail"
+        self.assertIn("https://t.me/bingroup",
+                      bot.normalize_link(bot.decode_link_file(raw_bin)))
+
+        ud = make_ud(["p1"], [], uid=uid)
+        bot.USER_DATA_CACHE[uid] = ud
+
+        class DocU:
+            file_size = 200
+            file_name = "links.txt"
+            mime_type = "text/plain"
+
+            async def get_file(self):
+                class F:
+                    async def download_as_bytearray(self):
+                        return bytearray(
+                            "https://t.me/autogroup1\n"
+                            "https://t.me/autogroup2\n".encode("utf-16"))
+                return F()
+
+        try:
+            # No WAIT_FILE state: a plain .txt document is auto-imported
+            upd = FakeMessageUpdate(uid, "", document=DocU())
+            ctx = FakeCtx(FakeBot())
+            await bot.message_handler(upd, ctx)
+            self.assertEqual(ud.data["rej"]["approved"],
+                             ["https://t.me/autogroup1",
+                              "https://t.me/autogroup2"])
+            self.assertIn("Imported 2 link(s), added 2 new",
+                          upd.message.replies[-1][0])
+        finally:
+            bot.USER_DATA_CACHE.pop(uid, None)
+
+    # ── 28. Cancel command / no legacy scope / original file untouched ──
     async def test_scope_and_cancel_cleanup(self):
         uid = bot.OWNER_ID
         ud = make_ud([], [], uid=uid)
