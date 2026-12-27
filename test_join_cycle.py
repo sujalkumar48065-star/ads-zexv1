@@ -1534,8 +1534,7 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any("APPROVE LINK?" in m["text"] for m in b.messages))
             self.assertEqual(dead_calls, [])
 
-            # re-adding removes false blacklist/denied entries
-            ud.data["rej"]["blacklist"] = ["https://t.me/groupone", "https://t.me/blackbad"]
+            # re-adding clears legacy denied entries, never duplicates
             ud.data["rej"]["denied"] = ["https://t.me/grouptwo"]
             ctx, upd = await send_state(
                 uid, bot.SEND_LINKS,
@@ -1543,7 +1542,6 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(ctx.user_data["_state"])
             self.assertEqual(ud.data["rej"]["approved"].count("https://t.me/groupone"), 1)
             self.assertIn("already approved", upd.message.replies[-1][0])
-            self.assertEqual(ud.data["rej"]["blacklist"], ["https://t.me/blackbad"])
             self.assertEqual(ud.data["rej"]["denied"], [])
 
             # near Telegram's 4096-char limit -> refuse and offer file import
@@ -1683,26 +1681,23 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             bot.USER_DATA_CACHE.pop(target, None)
 
     # ── 20. Link/blacklist/export/backup callbacks ──
-    async def test_links_blacklist_and_export_callbacks(self):
+    async def test_links_export_and_no_blacklist_ui(self):
         uid = bot.OWNER_ID
         ud = make_ud(["p1"], make_links(10), uid=uid, log_channel=-100123)
-        ud.data["rej"]["blacklist"] = ["https://t.me/bad1", "https://t.me/bad2"]
         bot.USER_DATA_CACHE[uid] = ud
         try:
             q, ctx = await press(uid, "rejoin_links")
             self.assertIn("APPROVED LINKS (10)", q.edits[-1][0])
+            self.assertNotIn("BLACKLIST", q.edits[-1][0])
+            cbs = all_callbacks(q.edits[-1][1]["reply_markup"])
+            self.assertNotIn("rejoin_blacklist", cbs)
+            self.assertNotIn("rejoin_scan_links", cbs)
+            self.assertNotIn("rejoin_link_types", cbs)
             q, ctx = await press(uid, "links_page_1")
             self.assertIn("Page 2 / 2", q.edits[-1][0])
             q, ctx = await press(uid, "links_remove_0")
             self.assertEqual(len(ud.data["rej"]["approved"]), 9)
             self.assertIn("Removed", q.edits[-1][0])
-            q, ctx = await press(uid, "rejoin_blacklist")
-            self.assertIn("BLACKLIST (2)", q.edits[-1][0])
-            q, ctx = await press(uid, "bl_remove_0")
-            self.assertEqual(ud.data["rej"]["blacklist"], ["https://t.me/bad2"])
-            q, ctx = await press(uid, "bl_clear")
-            self.assertEqual(ud.data["rej"]["blacklist"], [])
-            self.assertIn("Blacklist cleared", q.edits[-1][0])
             # export sends document
             b = FakeBot()
             q, _ = await press(uid, "rejoin_export", b=b)
@@ -1969,12 +1964,13 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(chunk.startswith("<b>"))
             self.assertTrue(chunk.endswith("</b>"))
 
-    # ── 25. Link scan: classify + exact members + type filter toggle ──
-    async def test_link_scan_classifies_members_and_filter_toggle(self):
+    # ── 25. Link Filter: scan + thresholds + presets/custom + output .txt ──
+    async def test_link_filter_scan_thresholds_and_output(self):
         uid = bot.OWNER_ID
         links = ["https://t.me/groupone", "https://t.me/chanone",
                  "https://t.me/discchan", "https://t.me/+InviteGroup1"]
-        ud = make_ud(["+91111"], links, uid=uid)
+        ud = make_ud(["+91111"], [], uid=uid)
+        ud.data["rej"]["filter_links"] = list(links)
         bot.USER_DATA_CACHE[uid] = ud
 
         class ScanClient:
@@ -2025,13 +2021,14 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             return None
 
         try:
-            res = await bot.run_link_scan(uid, ud, bot=None,
-                                          client_factory=factory,
-                                          sleeper=no_sleep)
+            res = await bot.run_link_filter_scan(uid, ud, bot=None,
+                                                 client_factory=factory,
+                                                 sleeper=no_sleep)
             self.assertEqual(res["error"], "")
             self.assertEqual(res["scanned"], 4)
             self.assertEqual(res["failed"], 0)
-            meta = ud.data["rej"]["link_meta"]
+            self.assertEqual(res["matched"], 3)
+            meta = ud.data["rej"]["filter_meta"]
             self.assertEqual(meta["https://t.me/groupone"]["kind"], "group")
             self.assertEqual(meta["https://t.me/groupone"]["members"], 1500)
             self.assertEqual(meta["https://t.me/chanone"]["kind"], "channel")
@@ -2039,31 +2036,94 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
                              "channel_discussion")
             self.assertEqual(meta["https://t.me/+InviteGroup1"]["kind"], "group")
             self.assertEqual(meta["https://t.me/+InviteGroup1"]["members"], 42)
-            counts, members = bot.link_category_counts(ud)
-            self.assertEqual(counts, {"group": 2, "channel": 1,
-                                      "channel_discussion": 1, "unknown": 0})
-            self.assertEqual(members["group"], 1542)
-            self.assertIn("Groups: 2", bot.format_link_type_summary(ud))
-            self.assertTrue(ud.data["rej"]["last_scan_at"])
-            screen, kb = bot.render_link_scan_screen(ud)
-            self.assertIn("LINK TYPES", screen)
-            self.assertIn("rejoin_scan_links", all_callbacks(kb))
-            self.assertIn("linkcat_channel", all_callbacks(kb))
+            counts = bot._filter_type_counts(ud)
+            self.assertEqual(counts["group"], 2)
+            self.assertEqual(counts["channel"], 1)
+            self.assertEqual(counts["channel_discussion"], 1)
+            self.assertEqual(counts["scanned"], 4)
+            self.assertEqual(counts["unscanned"], 0)
+            self.assertEqual(bot._filter_matched_links(ud),
+                             ["https://t.me/groupone", "https://t.me/chanone",
+                              "https://t.me/discchan"])
+            self.assertEqual(ud.data["rej"]["approved"], [])
+            self.assertTrue(ud.data["rej"]["filter_scanned_at"])
 
-            # Channels OFF: link leaves Approved (and therefore Export)
-            q, _ctx = await press(uid, "linkcat_channel")
-            self.assertNotIn("https://t.me/chanone", ud.data["rej"]["approved"])
-            self.assertIn("https://t.me/chanone",
-                          ud.data["rej"]["excluded_links"])
-            self.assertFalse(ud.data["rej"]["link_filters"]["channel"])
-            exported = "\n".join(ud.data["rej"]["approved"])
-            self.assertNotIn("chanone", exported)
+            # Rejoining screens stay clean: no unknown bucket, no scan buttons
+            self.assertNotIn("Unknown", bot.render_dashboard_text(ud))
+            self.assertNotIn("Unknown", bot.render_rejoin_text(ud))
+            screen, kb = bot.render_links_screen(ud, 0)
+            for cb in ("rejoin_scan_links", "rejoin_link_types",
+                       "rejoin_blacklist"):
+                self.assertNotIn(cb, all_callbacks(kb))
+            self.assertNotIn("BLACKLIST", screen)
 
-            # Channels back ON: link restored to Approved
-            q, _ctx = await press(uid, "linkcat_channel")
-            self.assertIn("https://t.me/chanone", ud.data["rej"]["approved"])
-            self.assertTrue(ud.data["rej"]["link_filters"]["channel"])
+            # Filter screen + menu
+            ftxt = bot.render_link_filter_text(ud)
+            self.assertIn("LINK FILTER", ftxt)
+            self.assertIn("Matched output: <b>3</b>", ftxt)
+            fcbs = all_callbacks(bot.link_filter_menu(ud))
+            for cb in ("linkfilter_scan", "linkfilter_download",
+                       "linkfilter_min_500", "linkfilter_min_1000",
+                       "linkfilter_min_5000", "linkfilter_min_custom"):
+                self.assertIn(cb, fcbs)
+            self.assertIn("menu_linkfilter", all_callbacks(bot.main_menu()))
+
+            # Preset 1000 via callback
+            q, _ctx = await press(uid, "linkfilter_min_1000")
+            self.assertEqual(ud.data["rej"]["filter_min_members"], 1000)
+            self.assertEqual(bot._filter_matched_links(ud),
+                             ["https://t.me/groupone", "https://t.me/chanone"])
+
+            # Custom minimum via text state
+            q, ctx = await press(uid, "linkfilter_min_custom")
+            upd = FakeMessageUpdate(uid, "2000")
+            await bot.message_handler(upd, ctx)
+            self.assertEqual(ud.data["rej"]["filter_min_members"], 2000)
+            self.assertEqual(bot._filter_matched_links(ud),
+                             ["https://t.me/chanone"])
+
+            # Download output .txt
+            b = FakeBot()
+            q, _ctx = await press(uid, "linkfilter_download", b=b)
+            docs = [m for m in b.messages if m.get("doc")]
+            self.assertEqual(len(docs), 1)
+            kwargs = docs[0]["kwargs"]
+            self.assertIn("2000plus", kwargs["filename"])
+            content = kwargs["document"].getvalue().decode("utf-8")
+            self.assertEqual(content, "https://t.me/chanone\n")
+
+            # Back to 500 preset
+            q, _ctx = await press(uid, "linkfilter_min_500")
+            self.assertEqual(len(bot._filter_matched_links(ud)), 3)
         finally:
+            bot.USER_DATA_CACHE.pop(uid, None)
+
+    # ── 25b. Legacy trapped links (blacklist/excluded) merge back on load ──
+    async def test_legacy_trapped_links_merge_on_load(self):
+        uid = 42424242
+        saved_store = copy.deepcopy(STORAGE.store)
+        try:
+            STORAGE.store = {
+                "user:%d:data" % uid: {
+                    "acc": {},
+                    "rej": {
+                        "approved": ["https://t.me/keepgroup"],
+                        "blacklist": ["https://t.me/trapped1",
+                                       "https://t.me/keepgroup"],
+                        "excluded_links": ["https://t.me/trapped2"],
+                    },
+                    "proxy": {},
+                },
+            }
+            udata = bot.UserData(uid)
+            self.assertEqual(udata.data["rej"]["approved"],
+                             ["https://t.me/keepgroup",
+                              "https://t.me/trapped1",
+                              "https://t.me/trapped2"])
+            self.assertEqual(udata.data["rej"]["blacklist"], [])
+            self.assertEqual(udata.data["rej"]["excluded_links"], [])
+        finally:
+            STORAGE.store = saved_store
             bot.USER_DATA_CACHE.pop(uid, None)
 
     # ── 26. Account profile management (name/bio/DP/refresh/delete) ──
@@ -2226,6 +2286,10 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             "GROUP_MANAGER", "scrap_add_task", "member_scraper",
             "appr_yes", "appr_no", "appr_skip_rest", "approval_queue",
             "auto_approve",
+            "rejoin_blacklist", "render_blacklist_screen", "bl_remove_",
+            "bl_clear", "bl_page_", "rejoin_scan_links", "rejoin_link_types",
+            "linkcat_", "render_link_scan_screen", "format_link_type_summary",
+            "link_category_counts", "_apply_link_filter", "run_link_scan",
         ]
         for token in forbidden:
             self.assertNotIn(token, source, "legacy token found: %s" % token)

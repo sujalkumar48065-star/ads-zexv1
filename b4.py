@@ -52,6 +52,7 @@ try:
     )
     from telethon.tl.functions.channels import (
         JoinChannelRequest, LeaveChannelRequest, GetFullChannelRequest,
+        GetParticipantsRequest,
     )
     from telethon.tl.functions.messages import (
         ImportChatInviteRequest, CheckChatInviteRequest, GetFullChatRequest,
@@ -61,7 +62,7 @@ try:
         UploadProfilePhotoRequest, DeletePhotosRequest, GetUserPhotosRequest,
     )
     from telethon.tl.functions.users import GetFullUserRequest
-    from telethon.tl.types import ChatInviteAlready
+    from telethon.tl.types import ChatInviteAlready, ChannelParticipantsRecent
     from telethon.sessions import StringSession
 except ImportError:
     import subprocess
@@ -82,6 +83,7 @@ except ImportError:
     )
     from telethon.tl.functions.channels import (
         JoinChannelRequest, LeaveChannelRequest, GetFullChannelRequest,
+        GetParticipantsRequest,
     )
     from telethon.tl.functions.messages import (
         ImportChatInviteRequest, CheckChatInviteRequest, GetFullChatRequest,
@@ -91,7 +93,7 @@ except ImportError:
         UploadProfilePhotoRequest, DeletePhotosRequest, GetUserPhotosRequest,
     )
     from telethon.tl.functions.users import GetFullUserRequest
-    from telethon.tl.types import ChatInviteAlready
+    from telethon.tl.types import ChatInviteAlready, ChannelParticipantsRecent
     from telethon.sessions import StringSession
 
 try:
@@ -204,7 +206,7 @@ load_api_config()
 (PHONE, OTP, PASSWORD, PROXY_HOST, SET_CHUNK_SIZE, SET_ROUND_GAP,
  SET_JOIN_DELAY, SET_LEAVE_DELAY, SET_LOG_CHANNEL, SET_MAX_RETRIES,
  SEND_LINKS, WAIT_FILE, AUTH_USER_ADD, ACC_NAME, ACC_BIO,
- ACC_PHOTO) = range(16)
+ ACC_PHOTO, FILTER_LINKS, FILTER_FILE, FILTER_MIN) = range(19)
 
 active_tasks: Dict[int, Dict[str, asyncio.Task]] = {}
 BOT_START_TIME = datetime.now()
@@ -492,12 +494,12 @@ def default_rejoin_data():
         "approved": [],
         "denied": [],
         "blacklist": [],
-        "link_meta": {},
-        "excluded_links": [],
-        "link_filters": {"group": True, "channel": True,
-                         "channel_discussion": True, "unknown": True},
-        "last_scan_at": "",
-        "link_scan_stop": False,
+        "filter_links": [],
+        "filter_meta": {},
+        "filter_output": [],
+        "filter_min_members": 500,
+        "filter_scanned_at": "",
+        "filter_scan_stop": False,
         "running": False,
         "paused": False,
         "round_in_progress": False,
@@ -568,11 +570,31 @@ class UserData:
                         merged = dict(rej["cycle_state"])
                         merged.update(value)
                         rej["cycle_state"] = merged
-                elif key in ("approved", "denied", "blacklist", "excluded_links"):
+                elif key in ("approved", "denied", "blacklist", "excluded_links",
+                             "filter_links", "filter_output"):
                     if isinstance(value, list):
                         rej[key] = [str(x) for x in value if str(x).strip()]
                 else:
                     rej[key] = value
+            # Legacy cleanup: fold every link trapped in the old blacklist /
+            # excluded pools back into Approved so nothing stays hidden.
+            legacy_pool = []
+            for legacy_key in ("blacklist", "excluded_links"):
+                legacy_vals = rej.get(legacy_key)
+                if not isinstance(legacy_vals, list):
+                    legacy_vals = rej_loaded.get(legacy_key)
+                if isinstance(legacy_vals, list):
+                    legacy_pool.extend(str(x) for x in legacy_vals
+                                       if str(x).strip())
+            if legacy_pool:
+                approved_now = rej.setdefault("approved", [])
+                seen_now = set(approved_now)
+                for legacy_link in legacy_pool:
+                    if legacy_link not in seen_now:
+                        seen_now.add(legacy_link)
+                        approved_now.append(legacy_link)
+            rej["blacklist"] = []
+            rej["excluded_links"] = []
 
         proxy_loaded = loaded.get("proxy")
         if isinstance(proxy_loaded, dict):
@@ -1964,8 +1986,9 @@ def main_menu():
          InlineKeyboardButton("👤  Accounts", callback_data="menu_accounts")],
         [InlineKeyboardButton("🔄  Join Cycle", callback_data="menu_rejoin"),
          InlineKeyboardButton("📜  Activity Logs", callback_data="menu_logs")],
-        [InlineKeyboardButton("⚙️  Settings", callback_data="menu_settings"),
-         InlineKeyboardButton("❓  Help", callback_data="menu_help")],
+        [InlineKeyboardButton("🔎  Link Filter", callback_data="menu_linkfilter"),
+         InlineKeyboardButton("⚙️  Settings", callback_data="menu_settings")],
+        [InlineKeyboardButton("❓  Help", callback_data="menu_help")],
     ])
 
 
@@ -2016,7 +2039,6 @@ def render_dashboard_text(ud):
             st.get("round_no", 0), st.get("next_group_index", 0)),
         "     Approved links: %d  •  Chunk size: %d  •  Groups/round: up to %d"
         % (len(rej.get("approved") or []), settings["chunk_size"], per_round),
-        "     Link types: %s" % esc(format_link_type_summary(ud)),
         "     Round gap: %s  •  Next round: %s" % (
             _format_gap_label(settings["round_gap_minutes"]), esc(next_txt)),
         "     Totals: %d joined • %d left • %d failed • %d flood waits" % (
@@ -2176,7 +2198,6 @@ def render_rejoin_text(ud, notice=None):
         "👥  Accounts: <b>%d</b> active / %d total" % (active, total),
         "📋  Approved links: <b>%d</b>  •  🧩  Chunk size: <b>%d</b>"
         % (len(rej.get("approved") or []), settings["chunk_size"]),
-        "🔎  Link types: %s" % esc(format_link_type_summary(ud)),
         "🔁  Round: <b>#%d</b>  •  📍  Next index: <b>%d</b>"
         % (int(st.get("round_no", 0) or 0), int(st.get("next_group_index", 0) or 0)),
         "⏱️  Round gap: <b>%s</b>  •  Next round: <b>%s</b>"
@@ -2310,61 +2331,60 @@ def log_settings_menu(ud):
     ])
 
 
-def _link_meta_suffix(rej, link):
-    info = _link_meta(rej).get(link)
-    if not isinstance(info, dict) or not info:
-        return ""
-    kind = info.get("kind") if info.get("kind") in LINK_KINDS else "unknown"
-    label = LINK_KIND_LABELS[kind].split(" (")[0]
-    suffix = " — %s" % label
-    if isinstance(info.get("members"), int):
-        suffix += " • %s members" % _fmt_count(info["members"])
-    return suffix
-
-
-def render_link_scan_screen(ud, notice=None):
+def render_link_filter_text(ud, notice=None):
     rej = ud.data.get("rej", {}) or {}
-    counts, members = link_category_counts(ud)
-    filters = _link_filters(rej)
-    lines = ["🔎  <b>LINK TYPES &amp; MEMBERS</b>", "━━━━━━━━━━━━━━━━━━━━", ""]
+    counts = _filter_type_counts(ud)
+    matched = _filter_matched_links(ud)
+    lines = ["🔎  <b>LINK FILTER</b>", "━━━━━━━━━━━━━━━━━━━━", ""]
     if notice:
         lines += [notice, ""]
-    for kind in LINK_KINDS:
-        member_txt = ""
-        if members.get(kind):
-            member_txt = " • %s members" % _fmt_count(members[kind])
-        state = "ON" if filters.get(kind, True) else "OFF"
-        lines.append("%s  <b>%s: %d</b>%s  —  %s"
-                     % (LINK_KIND_ICONS[kind], LINK_KIND_LABELS[kind],
-                        counts[kind], member_txt, state))
+    lines += [
+        "Bulk links yahan do. Bot har link ka type aur <b>exact member "
+        "count</b> check karke sirf wahi links output karega jinke members "
+        "tumhari limit se zyada hon — <b>output .txt file</b> me milega.",
+        "",
+        "📥  Input links: <b>%d</b>" % len(rej.get("filter_links") or []),
+        "🔎  Scanned: <b>%d</b>  •  👥 Groups: %d  •  📢 Channels: %d  •  💬 Channel+Discussion: %d"
+        % (counts["scanned"], counts["group"], counts["channel"],
+           counts["channel_discussion"]),
+        "🎯  Min members: <b>%d+</b>" % _filter_min_members(rej),
+        "✅  Matched output: <b>%d</b> link(s)" % len(matched),
+        "🕒  Last scan: %s" % _fmt_time(rej.get("filter_scanned_at")),
+    ]
+    if counts["unscanned"]:
+        lines += ["",
+                  "ℹ️  %d link(s) abhi scan nahi hue — <b>Scan &amp; Filter</b> dabao."
+                  % counts["unscanned"]]
     lines += ["",
-              "📋  Approved links: <b>%d</b>  •  🚫 Excluded by filter: <b>%d</b>"
-              % (len(rej.get("approved") or []),
-                 len(rej.get("excluded_links") or [])),
-              "🕒  Last scan: %s" % _fmt_time(rej.get("last_scan_at")),
-              "",
-              "• Member counts are fetched through a logged-in Telegram "
-              "account (MTProto), not the Bot API.",
-              "• Turning a type <b>OFF</b> removes those links from Approved "
-              "(Join Cycle + Export). Turning it back <b>ON</b> restores them.",
-              "• Unknown links are links not scanned yet, or links the "
-              "scanner account could not resolve."]
-    rows = []
-    toggle_labels = {
-        "group": "👥 Groups",
-        "channel": "📢 Channels",
-        "channel_discussion": "💬 Channel+Discussion",
-        "unknown": "❔ Unknown",
-    }
-    for kind in ("group", "channel", "channel_discussion", "unknown"):
-        rows.append([InlineKeyboardButton(
-            "%s (%d): %s" % (toggle_labels[kind], counts[kind],
-                             "ON" if filters.get(kind, True) else "OFF"),
-            callback_data="linkcat_%s" % kind)])
-    rows.append([InlineKeyboardButton("🔎  Start Scan", callback_data="rejoin_scan_links"),
-                 InlineKeyboardButton("⏹  Stop Scan", callback_data="linkscan_stop")])
-    rows.append([InlineKeyboardButton("🔙  Back to Links", callback_data="rejoin_links")])
-    return "\n".join(lines), InlineKeyboardMarkup(rows)
+              "• Member counts ek logged-in Telegram account (MTProto) se "
+              "fetch hote hain, Bot API se nahi.",
+              "• Scan Join Cycle ke <b>stopped</b> hone par chalao, taaki "
+              "usi account par load na pade.",
+              "• Ye system Join Cycle se alag hai — iske links Approved "
+              "links me nahi jate."]
+    return "\n".join(lines)
+
+
+def link_filter_menu(ud):
+    current = _filter_min_members(ud.data.get("rej") or {})
+
+    def preset(value):
+        mark = " ✓" if current == value else ""
+        return InlineKeyboardButton("%d+%s" % (value, mark),
+                                    callback_data="linkfilter_min_%d" % value)
+
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕  Add Links (text)", callback_data="linkfilter_add"),
+         InlineKeyboardButton("📂  Import .txt file", callback_data="linkfilter_import")],
+        [InlineKeyboardButton("🎯  Min members:", callback_data="menu_linkfilter")],
+        [preset(500), preset(1000), preset(5000)],
+        [InlineKeyboardButton("✏️  Custom min members", callback_data="linkfilter_min_custom")],
+        [InlineKeyboardButton("🔎  Scan & Filter", callback_data="linkfilter_scan"),
+         InlineKeyboardButton("⏹  Stop", callback_data="linkfilter_stop")],
+        [InlineKeyboardButton("📄  Download output .txt", callback_data="linkfilter_download"),
+         InlineKeyboardButton("🗑  Clear", callback_data="linkfilter_clear")],
+        [InlineKeyboardButton("🔙  Back", callback_data="back_main")],
+    ])
 
 
 def render_links_screen(ud, page=0, notice=None):
@@ -2379,14 +2399,11 @@ def render_links_screen(ud, page=0, notice=None):
     lines = ["🔗  <b>APPROVED LINKS (%d)</b>" % total, "━━━━━━━━━━━━━━━━━━━━", ""]
     if notice:
         lines += [notice, ""]
-    if total:
-        lines += [format_link_type_summary(ud), ""]
     if not links:
         lines.append("<i>No approved links yet. Add links or import a .txt file.</i>")
     else:
         for i in range(start, end):
-            lines.append("%d. %s%s" % (i + 1, esc(links[i]),
-                                       esc(_link_meta_suffix(rej, links[i]))))
+            lines.append("%d. %s" % (i + 1, esc(links[i])))
         if pages > 1:
             lines += ["", "Page %d / %d" % (page + 1, pages)]
     rows = []
@@ -2406,54 +2423,14 @@ def render_links_screen(ud, page=0, notice=None):
                 rows.append(nav)
     rows.append([InlineKeyboardButton("➕  Add Links", callback_data="rejoin_send_links"),
                  InlineKeyboardButton("📂  Import File", callback_data="rejoin_import_file")])
-    rows.append([InlineKeyboardButton("🔎  Scan Links + Members", callback_data="rejoin_scan_links"),
-                 InlineKeyboardButton("📊  Link Types", callback_data="rejoin_link_types")])
-    rows.append([InlineKeyboardButton("📄  Export Approved", callback_data="rejoin_export"),
-                 InlineKeyboardButton("🚫  Blacklist (%d)" % len(rej.get("blacklist") or []),
-                                      callback_data="rejoin_blacklist")])
+    rows.append([InlineKeyboardButton("📄  Export Approved", callback_data="rejoin_export")])
     if links:
         rows.append([InlineKeyboardButton("🗑  Clear All Links", callback_data="rejoin_clear_links")])
     rows.append([InlineKeyboardButton("🔙  Back to Join Cycle", callback_data="menu_rejoin")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
-def render_blacklist_screen(ud, page=0, notice=None):
-    rej = ud.data.get("rej", {}) or {}
-    blocked = rej.get("blacklist") or []
-    per_page = 8
-    total = len(blocked)
-    pages = max(1, (total + per_page - 1) // per_page)
-    page = max(0, min(int(page or 0), pages - 1))
-    start = page * per_page
-    end = min(start + per_page, total)
-    lines = ["🚫  <b>BLACKLIST (%d)</b>" % total, "━━━━━━━━━━━━━━━━━━━━", ""]
-    if notice:
-        lines += [notice, ""]
-    if not blocked:
-        lines.append("<i>Blacklist is empty.</i>")
-    else:
-        for i in range(start, end):
-            lines.append("%d. %s" % (i + 1, esc(blocked[i])))
-        if pages > 1:
-            lines += ["", "Page %d / %d" % (page + 1, pages)]
-    rows = []
-    if blocked:
-        remove_row = [InlineKeyboardButton("❌ %d" % (i + 1),
-                                           callback_data="bl_remove_%d" % i)
-                      for i in range(start, end)]
-        for j in range(0, len(remove_row), 4):
-            rows.append(remove_row[j:j + 4])
-        if pages > 1:
-            nav = []
-            if page > 0:
-                nav.append(InlineKeyboardButton("⬅️  Prev", callback_data="bl_page_%d" % (page - 1)))
-            if page + 1 < pages:
-                nav.append(InlineKeyboardButton("Next  ➡️", callback_data="bl_page_%d" % (page + 1)))
-            if nav:
-                rows.append(nav)
-        rows.append([InlineKeyboardButton("🗑  Clear Blacklist", callback_data="bl_clear")])
-    rows.append([InlineKeyboardButton("🔙  Back to Links", callback_data="rejoin_links")])
-    return "\n".join(lines), InlineKeyboardMarkup(rows)
+# Blacklist screen removed: legacy trapped links merge back into Approved on load.
 
 
 def render_stats_text(ud):
@@ -2468,8 +2445,7 @@ def render_stats_text(ud):
         "Status: <b>%s</b>\n"
         "🔁  Round: #%d  •  📍 Next index: %d\n"
         "👥  Accounts: %d active / %d total\n"
-        "📋  Approved links: %d  •  🚫 Blacklist: %d\n"
-        "🔎  Link types: %s\n"
+        "📋  Approved links: %d\n"
         "🧩  Chunk size: %d  •  ⏱️ Round gap: %s\n"
         "⏭️  Next round: %s\n\n"
         "<b>Totals</b>\n"
@@ -2483,8 +2459,7 @@ def render_stats_text(ud):
         % (esc(rejoin_status_label(ud.user_id, ud)),
            int(st.get("round_no", 0) or 0), int(st.get("next_group_index", 0) or 0),
            active, total, len(rej.get("approved") or []),
-           len(rej.get("blacklist") or []),
-           esc(format_link_type_summary(ud)), settings["chunk_size"],
+           settings["chunk_size"],
            _format_gap_label(settings["round_gap_minutes"]),
            esc(_next_round_text(ud.user_id, ud)),
            int(rej.get("joined_count", 0) or 0), int(rej.get("left_count", 0) or 0),
@@ -2607,11 +2582,10 @@ def help_text():
         "• <b>Join delay</b> and <b>Leave delay</b> apply between actions inside one account.\n"
         "• <b>Max retries</b> retries a FloodWait; the affected account waits, others continue.\n"
         "• A verified log channel is required to start.\n"
-        "• <b>Scan Links + Members</b> (Approved Links) classifies each link as "
-        "group, channel, or channel-with-discussion and fetches the exact "
-        "member count through a logged-in account. <b>Link Types</b> then "
-        "lets you switch a whole type OFF — those links leave Approved and "
-        "Export until switched back ON.\n\n"
+        "• <b>Link Filter</b> (main menu) Join Cycle se alag system hai: bulk "
+        "links do, min members set karo (500 / 1000 / 5000 / custom), scan "
+        "chalao — bot group/channel type aur exact members check karke "
+        "output <code>.txt</code> file dega.\n\n"
         "<b>Accounts</b>\n"
         "• Add via phone + OTP (and 2FA password if enabled).\n"
         "• Toggle accounts ON/OFF. Invalid sessions show a Re-login button.\n"
@@ -2662,82 +2636,70 @@ def _add_approved_links(ud, links):
     rej = ud.data["rej"]
     approved = rej.setdefault("approved", [])
     seen = set(approved)
-    blacklist = list(rej.get("blacklist") or [])
     denied = list(rej.get("denied") or [])
-    excluded = list(rej.get("excluded_links") or [])
-    blocked = set(blacklist)
     denied_set = set(denied)
-    excluded_set = set(excluded)
-    removed_blocked = set()
     removed_denied = set()
-    removed_excluded = set()
     added = 0
     for link in links:
-        if link in blocked:
-            removed_blocked.add(link)
         if link in denied_set:
             removed_denied.add(link)
-        if link in excluded_set:
-            removed_excluded.add(link)
         if link not in seen:
             seen.add(link)
             approved.append(link)
             added += 1
-    if removed_blocked:
-        rej["blacklist"] = [x for x in blacklist if x not in removed_blocked]
     if removed_denied:
         rej["denied"] = [x for x in denied if x not in removed_denied]
-    if removed_excluded:
-        rej["excluded_links"] = [x for x in excluded
-                                  if x not in removed_excluded]
     return added
 
 
 # ═══════════════════════════════════════════════════════════════════
-# LINK CLASSIFICATION (members + type) & TYPE FILTERS
+# LINK FILTER SYSTEM (separate from Join Cycle)
 # ═══════════════════════════════════════════════════════════════════
 # Member counts are fetched through a logged-in Telegram *account*
 # (MTProto/Telethon), never through the Bot API: a bot token cannot see
 # member counts of groups/channels it does not administer.
 
-LINK_KINDS = ("group", "channel", "channel_discussion", "unknown")
+LINK_KINDS = ("group", "channel", "channel_discussion")
 LINK_KIND_LABELS = {
     "group": "Groups",
     "channel": "Channels",
     "channel_discussion": "Channels with discussion group",
-    "unknown": "Unknown / not scanned",
 }
 LINK_KIND_ICONS = {
     "group": "👥",
     "channel": "📢",
     "channel_discussion": "💬",
-    "unknown": "❔",
 }
 
 
-def _link_filters(rej):
-    filters = rej.get("link_filters")
-    if not isinstance(filters, dict):
-        filters = {}
-        rej["link_filters"] = filters
-    for kind in LINK_KINDS:
-        filters[kind] = bool(filters.get(kind, True))
-    return filters
-
-
-def _link_meta(rej):
-    meta = rej.get("link_meta")
+def _filter_meta(rej):
+    meta = rej.get("filter_meta")
     if not isinstance(meta, dict):
         meta = {}
-        rej["link_meta"] = meta
+        rej["filter_meta"] = meta
     return meta
 
 
-def _link_kind(rej, link):
-    info = _link_meta(rej).get(link)
-    if isinstance(info, dict) and info.get("kind") in LINK_KINDS:
-        return info["kind"]
-    return "unknown"
+def _filter_min_members(rej):
+    try:
+        value = int((rej or {}).get("filter_min_members", 500) or 500)
+    except Exception:
+        value = 500
+    return max(0, min(value, 100000000))
+
+
+def _add_filter_links(ud, links):
+    """Bulk-add links to the Link Filter pool (separate from Approved)."""
+    rej = ud.data.setdefault("rej", {})
+    pool = rej.setdefault("filter_links", [])
+    seen = set(pool)
+    added = 0
+    for link in links:
+        if link not in seen:
+            seen.add(link)
+            pool.append(link)
+            added += 1
+    return added
 
 
 def _fmt_count(number):
@@ -2752,67 +2714,43 @@ def _fmt_count(number):
     return str(number)
 
 
-def link_category_counts(ud):
-    """Return (counts, member_totals) per link kind for approved links."""
+def _filter_type_counts(ud):
+    """Per-type counts for the Link Filter pool (scanned links only)."""
     rej = (ud.data.get("rej") or {})
-    counts = {kind: 0 for kind in LINK_KINDS}
-    members = {kind: 0 for kind in LINK_KINDS}
-    meta = _link_meta(rej)
-    for link in rej.get("approved") or []:
-        kind = _link_kind(rej, link)
-        counts[kind] += 1
-        info = meta.get(link) if isinstance(meta.get(link), dict) else {}
-        value = info.get("members")
-        if isinstance(value, int) and value >= 0:
-            members[kind] += value
-    return counts, members
+    counts = {"group": 0, "channel": 0, "channel_discussion": 0,
+              "scanned": 0, "unscanned": 0}
+    meta = _filter_meta(rej)
+    for link in rej.get("filter_links") or []:
+        info = meta.get(link)
+        if not isinstance(info, dict) or info.get("status") == "error":
+            counts["unscanned"] += 1
+            continue
+        counts["scanned"] += 1
+        kind = info.get("kind")
+        if kind in LINK_KINDS:
+            counts[kind] += 1
+        else:
+            counts["unscanned"] += 1
+            counts["scanned"] -= 1
+    return counts
 
 
-def format_link_type_summary(ud):
+def _filter_matched_links(ud):
+    """Links whose exact members >= current min and type is known."""
     rej = (ud.data.get("rej") or {})
-    counts, members = link_category_counts(ud)
-    total_members = sum(members.values())
-    text = ("👥 Groups: %d • 📢 Channels: %d • 💬 Channel+Discussion: %d "
-            "• ❔ Unknown: %d" % (counts["group"], counts["channel"],
-                                  counts["channel_discussion"],
-                                  counts["unknown"]))
-    if total_members:
-        text += " • 👤 Members (scanned): %s" % _fmt_count(total_members)
-    excluded = len(rej.get("excluded_links") or [])
-    if excluded:
-        text += " • 🚫 Excluded: %d" % excluded
-    return text
-
-
-def _apply_link_filter(ud, kind, enabled):
-    """Move links of *kind* between approved and excluded pools.
-
-    Turning a type OFF removes its links from Approved (so Join Cycle and
-    Export no longer include them); turning it back ON restores them.
-    """
-    rej = ud.data.setdefault("rej", {})
-    approved = list(rej.get("approved") or [])
-    excluded = list(rej.get("excluded_links") or [])
-    if not enabled:
-        moving = [link for link in approved if _link_kind(rej, link) == kind]
-        rej["approved"] = [link for link in approved
-                            if _link_kind(rej, link) != kind]
-        seen = set(excluded)
-        for link in moving:
-            if link not in seen:
-                seen.add(link)
-                excluded.append(link)
-        rej["excluded_links"] = excluded
-        return len(moving)
-    moving = [link for link in excluded if _link_kind(rej, link) == kind]
-    rej["excluded_links"] = [link for link in excluded
-                              if _link_kind(rej, link) != kind]
-    seen = set(rej["approved"])
-    for link in moving:
-        if link not in seen:
-            seen.add(link)
-            rej["approved"].append(link)
-    return len(moving)
+    minimum = _filter_min_members(rej)
+    meta = _filter_meta(rej)
+    matched = []
+    for link in rej.get("filter_links") or []:
+        info = meta.get(link)
+        if not isinstance(info, dict) or info.get("status") == "error":
+            continue
+        if info.get("kind") not in LINK_KINDS:
+            continue
+        members = info.get("members")
+        if isinstance(members, int) and members >= minimum:
+            matched.append(link)
+    return matched
 
 
 def _meta_from_entity_attrs(entity, meta):
@@ -2837,6 +2775,17 @@ async def _fill_meta_from_entity(client, entity, meta):
         raise
     except Exception:
         pass  # fall back to the count carried by the entity itself
+    if not (isinstance(members, int) and members >= 0):
+        # Second exact source: participants request with limit=0 returns
+        # the total count without downloading the participant list.
+        try:
+            part = await client(GetParticipantsRequest(
+                entity, ChannelParticipantsRecent(), 0, 0, 0))
+            members = getattr(part, "count", None)
+        except FloodWaitError:
+            raise
+        except Exception:
+            pass
     if isinstance(members, int) and members >= 0:
         meta["members"] = members
     if getattr(entity, "broadcast", None):
@@ -2868,7 +2817,20 @@ async def classify_link_with_client(client, link):
                 elif getattr(inv, "megagroup", None):
                     meta["kind"] = "group"
             return meta
-        entity = await client.get_entity(link)
+        entity = None
+        last_exc = None
+        for attempt in range(2):
+            try:
+                entity = await client.get_entity(link)
+                break
+            except FloodWaitError:
+                raise
+            except Exception as e:
+                last_exc = e
+                if attempt == 0:
+                    await asyncio.sleep(2)
+        if entity is None:
+            raise last_exc or RuntimeError("could not resolve link")
         await _fill_meta_from_entity(client, entity, meta)
         return meta
     except FloodWaitError:
@@ -2880,20 +2842,34 @@ async def classify_link_with_client(client, link):
         return meta
 
 
-async def run_link_scan(uid, ud, bot=None, client_factory=None, sleeper=None):
-    """Scan every approved link once through ONE logged-in account.
+async def run_link_filter_scan(uid, ud, bot=None, client_factory=None, sleeper=None):
+    """Scan the Link Filter pool through ONE logged-in account.
 
-    Stores kind + exact participants_count in ``link_meta`` and then
-    applies the type filters (OFF types move to the excluded pool).
-    Returns a summary dict; progress is saved every 20 links.
+    For every link: resolve type (group / channel / channel+discussion)
+    and exact participants_count via MTProto, store in ``filter_meta``.
+    Afterwards computes the matched output (>= min members). Progress is
+    saved every 20 links and a DM summary is always sent (error or not).
     """
     rej = ud.data.setdefault("rej", {})
     sleeper = sleeper or asyncio.sleep
-    phone = get_active_phone(ud)
     result = {"scanned": 0, "failed": 0, "stopped": False,
-              "error": "", "counts": {}, "members": {}}
+              "error": "", "matched": 0, "counts": {}}
+
+    async def dm(text):
+        if bot is None:
+            return
+        try:
+            await bot.send_message(chat_id=uid, text=text,
+                                   parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.debug("Link filter DM failed: %s", e)
+
+    phone = get_active_phone(ud)
     if not phone:
-        result["error"] = "No active account with a saved session. Add/login an account first."
+        result["error"] = ("No active account with a saved session. "
+                           "Add/login an account first.")
+        await dm("❌  <b>Link Filter scan nahi hua</b>\n%s"
+                 % esc(result["error"]))
         return result
     factory = client_factory or get_client
     try:
@@ -2902,15 +2878,19 @@ async def run_link_scan(uid, ud, bot=None, client_factory=None, sleeper=None):
         raise
     except Exception as e:
         result["error"] = "Could not connect account: %s" % _short_err(e, 120)
+        await dm("❌  <b>Link Filter scan nahi hua</b>\n%s"
+                 % esc(result["error"]))
         return result
     if not client:
-        result["error"] = "Account session is invalid — re-login it from Accounts."
+        result["error"] = "Account session invalid hai — Accounts se re-login karo."
+        await dm("❌  <b>Link Filter scan nahi hua</b>\n%s"
+                 % esc(result["error"]))
         return result
-    meta = _link_meta(rej)
-    links = list(rej.get("approved") or [])
+    meta = _filter_meta(rej)
+    links = list(rej.get("filter_links") or [])
     try:
         for index, link in enumerate(links):
-            if rej.get("link_scan_stop"):
+            if rej.get("filter_scan_stop"):
                 result["stopped"] = True
                 break
             try:
@@ -2919,8 +2899,9 @@ async def run_link_scan(uid, ud, bot=None, client_factory=None, sleeper=None):
                 meta[link] = {"kind": "unknown", "members": None, "title": "",
                               "status": "error", "error": "flood",
                               "checked_at": utc_now_iso()}
-                result["error"] = ("Telegram FloodWait %ss — scan stopped, "
-                                   "progress saved." % int(
+                result["error"] = ("Telegram FloodWait %ss — scan ruka, "
+                                   "progress save hai. Kuch der baad dobara "
+                                   "Scan dabao." % int(
                                        getattr(e, "seconds", 0) or 0))
                 result["stopped"] = True
                 break
@@ -2942,48 +2923,47 @@ async def run_link_scan(uid, ud, bot=None, client_factory=None, sleeper=None):
                     await res
         except Exception:
             pass
-    filters = _link_filters(rej)
-    for kind in LINK_KINDS:
-        if not filters.get(kind, True):
-            _apply_link_filter(ud, kind, False)
-    rej["last_scan_at"] = utc_now_iso()
-    rej["link_scan_stop"] = False
+    rej["filter_scanned_at"] = utc_now_iso()
+    rej["filter_scan_stop"] = False
+    rej["filter_output"] = _filter_matched_links(ud)
     ud.save()
-    counts, members = link_category_counts(ud)
+    counts = _filter_type_counts(ud)
     result["counts"] = counts
-    result["members"] = members
-    log_activity(uid, "Link scan finished: %d scanned, %d failed, %s"
+    result["matched"] = len(rej["filter_output"])
+    log_activity(uid, "Link filter scan: %d scanned, %d failed, %d matched >=%d"
                  % (result["scanned"], result["failed"],
-                    format_link_type_summary(ud)))
-    if bot is not None and not result["error"]:
-        try:
-            await bot.send_message(
-                chat_id=uid,
-                text=("🔎  <b>Link scan finished</b>\n"
-                      "━━━━━━━━━━━━━━━━━━━━\n"
-                      "%s\n"
-                      "Scanned: %d • Failed: %d • Open "
-                      "<b>Approved Links → Link Types</b> to toggle types."
-                      % (esc(format_link_type_summary(ud)),
-                         result["scanned"], result["failed"])),
-                parse_mode=ParseMode.HTML)
-        except Exception as e:
-            logger.debug("Link scan summary send failed: %s", e)
+                    result["matched"], _filter_min_members(rej)))
+    summary = ("🔎  <b>Link Filter scan finished</b>\n"
+               "━━━━━━━━━━━━━━━━━━━━\n"
+               "📥  Input: %d  •  🔎 Scanned: %d  •  ❌ Failed: %d\n"
+               "👥  Groups: %d  •  📢 Channels: %d  •  💬 Channel+Discussion: %d\n"
+               "🎯  Min members: %d+\n"
+               "✅  <b>Matched: %d link(s)</b> — Link Filter screen par "
+               "<b>Download output .txt</b> dabao, file mil jayegi."
+               % (len(links), result["scanned"], result["failed"],
+                  counts["group"], counts["channel"],
+                  counts["channel_discussion"],
+                  _filter_min_members(rej), result["matched"]))
+    if result["error"]:
+        summary = ("⚠️  <b>Scan beech me ruka</b>\n<code>%s</code>\n\n%s"
+                   % (esc(result["error"]), summary))
+    await dm(summary)
     return result
 
 
-async def _link_scan_background(uid, ud, bot):
+async def _link_filter_background(uid, ud, bot):
     try:
-        await run_link_scan(uid, ud, bot=bot)
+        await run_link_filter_scan(uid, ud, bot=bot)
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        logger.warning("Link scan task failed for %s: %s", uid, e)
+        logger.warning("Link filter task failed for %s: %s", uid, e)
     finally:
         tasks = active_tasks.get(uid) or {}
         current = asyncio.current_task()
-        if tasks.get("linkscan") is current:
-            tasks.pop("linkscan", None)
+        if tasks.get("linkfilter") is current:
+            tasks.pop("linkfilter", None)
+
 
 # ═══════════════════════════════════════════════════════════════════
 # CALLBACKS & SCREEN FLOWS
@@ -3475,77 +3455,145 @@ async def button_handler(update, context):
                                 log_settings_menu(ud))
                     await answer("Log channel test failed.", alert=True)
 
-        # ── Approved links & blacklist ────────────────────────────
-        elif data == "rejoin_link_types":
-            txt, kb = render_link_scan_screen(ud)
-            await _edit(query, txt, kb)
+        # ── Approved links ────────────────────────────────────────
+        elif data == "menu_linkfilter":
+            await _edit(query, render_link_filter_text(ud), link_filter_menu(ud))
 
-        elif data.startswith("linkcat_"):
-            kind = data[len("linkcat_"):]
-            if kind not in LINK_KINDS:
-                await answer("Unknown link type.", alert=True)
-            else:
-                filters = _link_filters(rej)
-                new_state = not bool(filters.get(kind, True))
-                filters[kind] = new_state
-                moved = _apply_link_filter(ud, kind, new_state)
-                ud.save()
-                label = LINK_KIND_LABELS[kind]
-                if new_state:
-                    notice = ("✅  <b>%s ON</b> — %d link(s) restored to Approved."
-                              % (esc(label), moved))
-                else:
-                    notice = ("🚫  <b>%s OFF</b> — %d link(s) removed from "
-                              "Approved (Join Cycle + Export)." % (esc(label), moved))
-                log_activity(uid, "Link type %s: %s (%d links)"
-                             % (kind, "ON" if new_state else "OFF", moved))
-                txt, kb = render_link_scan_screen(ud, notice=notice)
-                await _edit(query, txt, kb)
-                await answer("%s %s" % (label, "ON" if new_state else "OFF"))
+        elif data == "linkfilter_add":
+            context.user_data["_state"] = FILTER_LINKS
+            await _edit(query,
+                        "🔎  <b>LINK FILTER — ADD LINKS</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "Telegram links bhejo (ek line me ek, ya spaces/commas separated):\n\n"
+                        "<code>https://t.me/groupname</code>\n"
+                        "<code>https://t.me/+invitehash</code>\n"
+                        "<code>@groupname</code>\n\n"
+                        "Ye links Join Cycle me nahi jayenge — sirf filter ke liye hain.",
+                        _cancel_markup("menu_linkfilter"))
 
-        elif data == "rejoin_scan_links":
-            if task_alive(uid, "linkscan"):
-                txt, kb = render_link_scan_screen(
-                    ud, notice="ℹ️  <b>A link scan is already running.</b> "
-                               "Stop it there or wait for it to finish.")
-                await _edit(query, txt, kb)
-                await answer("Scan already running.", alert=True)
-            elif not get_active_phone(ud):
-                txt, kb = render_link_scan_screen(
-                    ud, notice="❌  <b>No active account with a saved session.</b> "
-                               "Add/login an account first — member counts are "
-                               "fetched through a logged-in account, not the bot.")
-                await _edit(query, txt, kb)
-                await answer("No active account for scanning.", alert=True)
-            elif not (rej.get("approved") or []):
-                txt, kb = render_link_scan_screen(
-                    ud, notice="ℹ️  <b>No approved links to scan.</b> "
-                               "Import a .txt file first.")
-                await _edit(query, txt, kb)
-                await answer("No approved links.", alert=True)
-            else:
-                rej["link_scan_stop"] = False
-                ud.save()
-                task = asyncio.create_task(_link_scan_background(uid, ud, context.bot))
-                active_tasks.setdefault(uid, {})["linkscan"] = task
-                txt, kb = render_link_scan_screen(
-                    ud, notice="🔎  <b>Scan started.</b> Checking every approved "
-                               "link through one account — this can take a "
-                               "while for large lists. You will get a DM when "
-                               "it finishes.")
-                await _edit(query, txt, kb)
-                await answer("Link scan started.")
-                log_activity(uid, "Link scan started (%d links)"
-                             % len(rej.get("approved") or []))
+        elif data == "linkfilter_import":
+            context.user_data["_state"] = FILTER_FILE
+            await _edit(query,
+                        "📂  <b>LINK FILTER — IMPORT .txt</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "Bulk links wali <code>.txt</code> file upload karo. "
+                        "Saare links ek saath filter pool me add ho jayenge.",
+                        _cancel_markup("menu_linkfilter"))
 
-        elif data == "linkscan_stop":
-            rej["link_scan_stop"] = True
+        elif data == "linkfilter_min_custom":
+            context.user_data["_state"] = FILTER_MIN
+            await _edit(query,
+                        "🎯  <b>CUSTOM MIN MEMBERS</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "Number bhejo — sirf utne ya usse zyada members wale "
+                        "groups/channels output me aayenge:",
+                        _cancel_markup("menu_linkfilter"))
+
+        elif data.startswith("linkfilter_min_"):
+            try:
+                value = int(data[len("linkfilter_min_"):])
+            except Exception:
+                value = 500
+            rej["filter_min_members"] = max(0, min(value, 100000000))
             ud.save()
-            txt, kb = render_link_scan_screen(
-                ud, notice="⏹  <b>Stop requested.</b> The scan will stop "
-                           "after the current link and save progress.")
-            await _edit(query, txt, kb)
+            log_activity(uid, "Link filter min members: %d" % value)
+            await _edit(query,
+                        render_link_filter_text(
+                            ud, notice="🎯  <b>Min members set: %d+</b>" % value),
+                        link_filter_menu(ud))
+            await answer("Min members: %d+" % value)
+
+        elif data == "linkfilter_scan":
+            if task_alive(uid, "linkfilter"):
+                await _edit(query,
+                            render_link_filter_text(
+                                ud, notice="ℹ️  <b>Ek scan already chal raha hai.</b>"),
+                            link_filter_menu(ud))
+                await answer("Scan already running.", alert=True)
+            elif task_alive(uid, "rej") or any_task_alive(uid, "rej_"):
+                await _edit(query,
+                            render_link_filter_text(
+                                ud, notice="⚠️  <b>Join Cycle chal raha hai.</b> "
+                                           "Scan ek logged-in account se hota hai — "
+                                           "pehle Join Cycle STOP karo, phir scan chalao."),
+                            link_filter_menu(ud))
+                await answer("Stop Join Cycle first.", alert=True)
+            elif not get_active_phone(ud):
+                await _edit(query,
+                            render_link_filter_text(
+                                ud, notice="❌  <b>Active account nahi hai.</b> "
+                                           "Pehle account add/login karo — members "
+                                           "account (MTProto) se fetch hote hain."),
+                            link_filter_menu(ud))
+                await answer("No active account.", alert=True)
+            elif not (rej.get("filter_links") or []):
+                await _edit(query,
+                            render_link_filter_text(
+                                ud, notice="ℹ️  <b>Pehle links add/import karo.</b>"),
+                            link_filter_menu(ud))
+                await answer("No filter links.", alert=True)
+            else:
+                rej["filter_scan_stop"] = False
+                ud.save()
+                task = asyncio.create_task(_link_filter_background(uid, ud, context.bot))
+                active_tasks.setdefault(uid, {})["linkfilter"] = task
+                await _edit(query,
+                            render_link_filter_text(
+                                ud, notice="🔎  <b>Scan started.</b> Har link ka "
+                                           "type + exact members check ho raha hai. "
+                                           "Khatam hone par DM aayega."),
+                            link_filter_menu(ud))
+                await answer("Link filter scan started.")
+                log_activity(uid, "Link filter scan started (%d links)"
+                             % len(rej.get("filter_links") or []))
+
+        elif data == "linkfilter_stop":
+            rej["filter_scan_stop"] = True
+            ud.save()
+            await _edit(query,
+                        render_link_filter_text(
+                            ud, notice="⏹  <b>Stop requested.</b> Current link ke "
+                                       "baad scan rukega, progress save rahega."),
+                        link_filter_menu(ud))
             await answer("Scan stop requested.")
+
+        elif data == "linkfilter_download":
+            matched = _filter_matched_links(ud)
+            minimum = _filter_min_members(rej)
+            if not matched:
+                await _edit(query,
+                            render_link_filter_text(
+                                ud, notice="ℹ️  <b>Output khaali hai.</b> Pehle "
+                                           "Scan & Filter chalao, ya min members kam karo."),
+                            link_filter_menu(ud))
+                await answer("No matched links.", alert=True)
+            else:
+                content = "\n".join(matched) + "\n"
+                buf = io.BytesIO(content.encode("utf-8"))
+                await context.bot.send_document(
+                    chat_id=uid, document=buf,
+                    filename="filtered_links_%dplus.txt" % minimum,
+                    caption="🔎  Link Filter output — %d link(s) with %d+ members"
+                            % (len(matched), minimum))
+                await _edit(query,
+                            render_link_filter_text(
+                                ud, notice="📄  <b>Output file bhej di (%d links).</b>"
+                                           % len(matched)),
+                            link_filter_menu(ud))
+                await answer("Output file sent.")
+                log_activity(uid, "Downloaded filter output (%d links)" % len(matched))
+
+        elif data == "linkfilter_clear":
+            rej["filter_links"] = []
+            rej["filter_meta"] = {}
+            rej["filter_output"] = []
+            ud.save()
+            log_activity(uid, "Cleared link filter pool")
+            await _edit(query,
+                        render_link_filter_text(
+                            ud, notice="🗑  <b>Filter pool clear ho gaya.</b>"),
+                        link_filter_menu(ud))
+            await answer("Filter pool cleared.")
 
         elif data == "rejoin_links":
             context.user_data["links_page"] = 0
@@ -3634,50 +3682,6 @@ async def button_handler(update, context):
             txt, kb = render_links_screen(ud, 0, notice="🗑  <b>Approved links cleared.</b>")
             await _edit(query, txt, kb)
             await answer("Approved links cleared.")
-
-        elif data == "rejoin_blacklist":
-            context.user_data["bl_page"] = 0
-            txt, kb = render_blacklist_screen(ud, 0)
-            await _edit(query, txt, kb)
-
-        elif data.startswith("bl_page_"):
-            try:
-                page = int(data[len("bl_page_"):])
-            except Exception:
-                page = 0
-            context.user_data["bl_page"] = page
-            txt, kb = render_blacklist_screen(ud, page)
-            await _edit(query, txt, kb)
-
-        elif data.startswith("bl_remove_"):
-            try:
-                idx = int(data[len("bl_remove_"):])
-            except Exception:
-                idx = -1
-            blocked = rej.get("blacklist") or []
-            if 0 <= idx < len(blocked):
-                removed = blocked.pop(idx)
-                ud.save()
-                log_activity(uid, "Removed from blacklist: %s" % str(removed)[:60])
-                page = int(context.user_data.get("bl_page", 0) or 0)
-                while page > 0 and page * 8 >= len(blocked):
-                    page -= 1
-                context.user_data["bl_page"] = page
-                txt, kb = render_blacklist_screen(
-                    ud, page, notice="🗑  Removed <code>%s</code>." % esc(str(removed)[:90]))
-                await _edit(query, txt, kb)
-                await answer("Removed from blacklist.")
-            else:
-                await answer("Entry not found.", alert=True)
-
-        elif data == "bl_clear":
-            rej["blacklist"] = []
-            ud.save()
-            context.user_data["bl_page"] = 0
-            log_activity(uid, "Cleared blacklist")
-            txt, kb = render_blacklist_screen(ud, 0, notice="🗑  <b>Blacklist cleared.</b>")
-            await _edit(query, txt, kb)
-            await answer("Blacklist cleared.")
 
         elif data == "rejoin_stats":
             await _edit(query, render_stats_text(ud), stats_menu())
@@ -4289,6 +4293,96 @@ async def message_handler(update, context):
             back_markup)
         return None
 
+    # ── Link Filter: text links / file import / custom minimum ────
+    if state == FILTER_LINKS:
+        raw = message.text or message.caption or ""
+        if len(raw) >= 3900:
+            done()
+            await reply(
+                "⚠️  <b>Message is too long for Telegram.</b>\n"
+                "Badi list ke liye <b>Import .txt file</b> use karo.",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📂  Import .txt", callback_data="linkfilter_import")],
+                    [InlineKeyboardButton("🔙  Back to Link Filter", callback_data="menu_linkfilter")],
+                ]))
+            return None
+        links = normalize_link(raw)
+        if not links:
+            await reply("❌  <b>No valid Telegram links found.</b>\n"
+                        "Try again or /cancel.", _cancel_markup("menu_linkfilter"))
+            return keep(FILTER_LINKS)
+        added = _add_filter_links(ud, links)
+        ud.save()
+        done()
+        total = len((ud.data.get("rej") or {}).get("filter_links") or [])
+        notice = ("✅  <b>Added %d new link(s).</b>\n"
+                  "Total filter links: <b>%d</b>." % (added, total))
+        log_activity(uid, "Link filter: added %d links (total %d)" % (added, total))
+        await reply(render_link_filter_text(ud, notice=notice),
+                    link_filter_menu(ud))
+        return None
+
+    if state == FILTER_FILE:
+        if not message.document:
+            await reply("📂  Please upload a <code>.txt</code> file with links, "
+                        "or /cancel.", _cancel_markup("menu_linkfilter"))
+            return keep(FILTER_FILE)
+        if (getattr(message.document, "file_size", 0) or 0) > 20 * 1024 * 1024:
+            await reply("❌  <b>File is too large.</b> Split it and upload again.",
+                        _cancel_markup("menu_linkfilter"))
+            return keep(FILTER_FILE)
+        try:
+            tg_file = await message.document.get_file()
+            raw_bytes = await tg_file.download_as_bytearray()
+            text = decode_link_file(raw_bytes)
+        except Exception as e:
+            await reply("❌  <b>Could not read the file.</b>\n<code>%s</code>"
+                        % esc(_short_err(e, 140)), _cancel_markup("menu_linkfilter"))
+            return keep(FILTER_FILE)
+        links = normalize_link(text)
+        if not links:
+            mentions = (text.lower().count("t.me")
+                        + text.lower().count("telegram.me"))
+            await reply(
+                "❌  <b>No valid links found in the file.</b>\n"
+                "Scanned %d characters, found %d <code>t.me</code> mention(s). "
+                "Plain .txt file with joinable links upload karo, ya /cancel."
+                % (len(text), mentions),
+                _cancel_markup("menu_linkfilter"))
+            return keep(FILTER_FILE)
+        added = _add_filter_links(ud, links)
+        ud.save()
+        done()
+        total = len((ud.data.get("rej") or {}).get("filter_links") or [])
+        notice = ("✅  <b>Imported %d link(s), added %d new.</b>\n"
+                  "Total filter links: <b>%d</b>." % (len(links), added, total))
+        log_activity(uid, "Link filter import: %d links (added %d, total %d)"
+                     % (len(links), added, total))
+        await reply(render_link_filter_text(ud, notice=notice),
+                    link_filter_menu(ud))
+        return None
+
+    if state == FILTER_MIN:
+        digits = re.sub(r"[^\d]", "", msg or "")
+        try:
+            value = int(digits)
+            if not (0 <= value <= 100000000):
+                raise ValueError("range")
+        except Exception:
+            await reply("❌  <b>Invalid number.</b> Sirf digits bhejo, jaise "
+                        "<code>2000</code>, ya /cancel.",
+                        _cancel_markup("menu_linkfilter"))
+            return keep(FILTER_MIN)
+        rej = ud.data.setdefault("rej", {})
+        rej["filter_min_members"] = value
+        ud.save()
+        log_activity(uid, "Link filter custom min: %d" % value)
+        done()
+        await reply(render_link_filter_text(
+            ud, notice="🎯  <b>Min members set: %d+</b>" % value),
+            link_filter_menu(ud))
+        return None
+
     # ── Links: manual text input ─────────────────────────────────
     if state == SEND_LINKS:
         raw = message.text or message.caption or ""
@@ -4374,8 +4468,8 @@ async def message_handler(update, context):
         if added:
             notice = ("✅  <b>Imported %d link(s), added %d new.</b>\n"
                       "Total approved: <b>%d</b>.\n"
-                      "Tip: open <b>Scan Links + Members</b> to classify "
-                      "groups/channels and fetch exact member counts."
+                      "Tip: members/type filter chahiye ho to <b>Link Filter</b> "
+                      "section se alag scan karke output .txt le lo."
                       % (len(links), added, total))
             log_activity(uid, "Imported %d links (added %d, total %d)"
                          % (len(links), added, total))
