@@ -196,6 +196,16 @@ class FakeClient:
             return types.SimpleNamespace(
                 full_user=types.SimpleNamespace(about="fake bio"))
         if req_name in ("GetFullChannelRequest", "GetFullChatRequest"):
+            if self.world.behavior:
+                ent = getattr(request, "channel", None)
+                res = self.world.behavior(
+                    self, "full", getattr(ent, "link", None))
+                if isinstance(res, int):
+                    return types.SimpleNamespace(
+                        full_chat=types.SimpleNamespace(
+                            participants_count=res, linked_chat_id=None))
+                if res is not None and not isinstance(res, bool):
+                    return res
             return types.SimpleNamespace(full_chat=types.SimpleNamespace(
                 participants_count=0, linked_chat_id=None))
         kind, link = self._req_kind(request)
@@ -352,6 +362,7 @@ def make_ud(acc_phones, links=None, chunk_size=2, gap=5, join_delay=3,
         "log_mode": log_mode,
         "notifications": notifications,
         "retry_on_flood": retry_on_flood,
+        "filter_enabled": False,
         "max_retries": max_retries,
         "cycle_state": bot.default_join_cycle_state(),
     }
@@ -996,7 +1007,8 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s, {
             "chunk_size": 2, "round_gap_minutes": 5, "join_delay": 3,
             "leave_delay": 3, "max_retries": 2, "log_mode": "round_summary",
-            "log_channel_id": "", "notifications": True, "retry_on_flood": True})
+            "log_channel_id": "", "notifications": True, "retry_on_flood": True,
+            "filter_enabled": True})
         clamped = bot.rejoin_cycle_settings({
             "chunk_size": 99, "round_gap_minutes": 999, "join_delay": 0,
             "leave_delay": 999, "max_retries": 99, "log_mode": "weird",
@@ -1698,9 +1710,11 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             q, ctx = await press(uid, "links_remove_0")
             self.assertEqual(len(ud.data["rej"]["approved"]), 9)
             self.assertIn("Removed", q.edits[-1][0])
+            q, ctx = await press(uid, "rejoin_export_menu")
+            self.assertIn("EXPORT LINKS", q.edits[-1][0])
             # export sends document
             b = FakeBot()
-            q, _ = await press(uid, "rejoin_export", b=b)
+            q, _ = await press(uid, "export_all", b=b)
             self.assertTrue(any(m.get("doc") for m in b.messages))
             q, _ = await press(uid, "rejoin_clear_links")
             self.assertEqual(ud.data["rej"]["approved"], [])
@@ -1964,137 +1978,144 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(chunk.startswith("<b>"))
             self.assertTrue(chunk.endswith("</b>"))
 
-    # ── 25. Link Filter: scan + thresholds + presets/custom + output .txt ──
-    async def test_link_filter_scan_thresholds_and_output(self):
+    # ── 25. Member tracking during joins + export filter from stored data ──
+    async def test_member_tracking_during_join_and_export_filter(self):
         uid = bot.OWNER_ID
         links = ["https://t.me/groupone", "https://t.me/chanone",
-                 "https://t.me/discchan", "https://t.me/+InviteGroup1"]
-        ud = make_ud(["+91111"], [], uid=uid)
-        ud.data["rej"]["filter_links"] = list(links)
+                 "https://t.me/discchan", "https://t.me/+InviteGroup1",
+                 "https://t.me/groupfive"]
+        ud = make_ud(["+91111"], links, chunk_size=1, gap=5, uid=uid)
+        ud.data["rej"]["filter_enabled"] = True
         bot.USER_DATA_CACHE[uid] = ud
+        members_map = {"https://t.me/groupone": 1500,
+                       "https://t.me/chanone": 2500,
+                       "https://t.me/discchan": 900,
+                       "https://t.me/+InviteGroup1": 42,
+                       "https://t.me/groupfive": 7000}
+        entities = {
+            "https://t.me/groupone": types.SimpleNamespace(
+                title="Group One", broadcast=False, megagroup=True,
+                participants_count=None, link="https://t.me/groupone"),
+            "https://t.me/chanone": types.SimpleNamespace(
+                title="Chan One", broadcast=True, megagroup=False,
+                participants_count=None, link="https://t.me/chanone"),
+            "https://t.me/discchan": types.SimpleNamespace(
+                title="Disc Chan", broadcast=True, megagroup=False,
+                participants_count=None, link="https://t.me/discchan"),
+            "https://t.me/+InviteGroup1": types.SimpleNamespace(
+                title="Invite Group", broadcast=False, megagroup=True,
+                participants_count=None, link="https://t.me/+InviteGroup1"),
+            "https://t.me/groupfive": types.SimpleNamespace(
+                title="Group Five", broadcast=False, megagroup=True,
+                participants_count=None, link="https://t.me/groupfive"),
+        }
 
-        class ScanClient:
-            def __init__(self):
-                self.disconnected = 0
-                self.entities = {
-                    "https://t.me/groupone": types.SimpleNamespace(
-                        title="Group One", broadcast=False, megagroup=True,
-                        participants_count=None),
-                    "https://t.me/chanone": types.SimpleNamespace(
-                        title="Chan One", broadcast=True, megagroup=False,
-                        participants_count=None),
-                    "https://t.me/discchan": types.SimpleNamespace(
-                        title="Disc Chan", broadcast=True, megagroup=False,
-                        participants_count=None),
-                    "https://t.me/+InviteGroup1": types.SimpleNamespace(
-                        title="Invite Group", broadcast=False, megagroup=True,
-                        participants_count=None),
-                }
-
-            async def get_entity(self, link):
-                return self.entities[link]
-
-            async def __call__(self, request):
-                name = type(request).__name__
-                if name == "CheckChatInviteRequest":
-                    return ChatInviteAlready(
-                        self.entities["https://t.me/+InviteGroup1"])
-                if name == "GetFullChannelRequest":
-                    ent = request.channel
-                    counts = {"Group One": 1500, "Chan One": 2500,
-                              "Disc Chan": 900, "Invite Group": 42}
-                    linked = 777 if ent.title == "Disc Chan" else None
-                    return types.SimpleNamespace(full_chat=types.SimpleNamespace(
-                        participants_count=counts[ent.title],
-                        linked_chat_id=linked))
-                raise AssertionError(name)
-
-            async def disconnect(self):
-                self.disconnected += 1
-
-        client = ScanClient()
-
-        async def factory(phone, ud_):
-            return client
-
-        async def no_sleep(seconds):
+        def behavior(client, action, link):
+            if action == "entity":
+                return entities.get(link)
+            if action == "full":
+                if link == "https://t.me/discchan":
+                    return types.SimpleNamespace(
+                        full_chat=types.SimpleNamespace(
+                            participants_count=900, linked_chat_id=777))
+                return members_map.get(link, 0)
+            if action == "check" and link == "https://t.me/+InviteGroup1":
+                return ChatInviteAlready(entities[link])
             return None
 
+        world = World(behavior=behavior)
+        engine, _fbot, _sleeper, _clock = make_engine(ud, world)
         try:
-            res = await bot.run_link_filter_scan(uid, ud, bot=None,
-                                                 client_factory=factory,
-                                                 sleeper=no_sleep)
-            self.assertEqual(res["error"], "")
-            self.assertEqual(res["scanned"], 4)
-            self.assertEqual(res["failed"], 0)
-            self.assertEqual(res["matched"], 3)
-            meta = ud.data["rej"]["filter_meta"]
+            await engine.execute_round()  # joins groupone
+            meta = ud.data["rej"]["link_meta"]
             self.assertEqual(meta["https://t.me/groupone"]["kind"], "group")
             self.assertEqual(meta["https://t.me/groupone"]["members"], 1500)
+            first_checked = meta["https://t.me/groupone"]["checked_at"]
+            self.assertTrue(first_checked)
+
+            await engine.execute_round()  # leaves groupone, joins chanone
+            await engine.execute_round()  # joins discchan
+            await engine.execute_round()  # joins invite group
+            await engine.execute_round()  # joins groupfive
+            meta = ud.data["rej"]["link_meta"]
             self.assertEqual(meta["https://t.me/chanone"]["kind"], "channel")
+            self.assertEqual(meta["https://t.me/chanone"]["members"], 2500)
             self.assertEqual(meta["https://t.me/discchan"]["kind"],
                              "channel_discussion")
             self.assertEqual(meta["https://t.me/+InviteGroup1"]["kind"], "group")
             self.assertEqual(meta["https://t.me/+InviteGroup1"]["members"], 42)
-            counts = bot._filter_type_counts(ud)
-            self.assertEqual(counts["group"], 2)
-            self.assertEqual(counts["channel"], 1)
-            self.assertEqual(counts["channel_discussion"], 1)
-            self.assertEqual(counts["scanned"], 4)
-            self.assertEqual(counts["unscanned"], 0)
-            self.assertEqual(bot._filter_matched_links(ud),
-                             ["https://t.me/groupone", "https://t.me/chanone",
-                              "https://t.me/discchan"])
-            self.assertEqual(ud.data["rej"]["approved"], [])
-            self.assertTrue(ud.data["rej"]["filter_scanned_at"])
+            self.assertEqual(bot._stored_member_count(ud), 5)
 
-            # Rejoining screens stay clean: no unknown bucket, no scan buttons
+            await engine.execute_round()  # wraps to groupone again
+            meta = ud.data["rej"]["link_meta"]
+            # dedupe: groupone is NOT re-fetched on the second join
+            self.assertEqual(meta["https://t.me/groupone"]["checked_at"],
+                             first_checked)
+
+            # Export filtering uses stored data only
+            self.assertEqual(bot._links_with_min_members(ud, 0), links)
+            self.assertEqual(bot._links_with_min_members(ud, 1000),
+                             ["https://t.me/groupone", "https://t.me/chanone",
+                              "https://t.me/groupfive"])
+            self.assertEqual(bot._links_with_min_members(ud, 2000),
+                             ["https://t.me/chanone", "https://t.me/groupfive"])
+
+            # Rejoining screens stay clean: no old filter section/buttons
             self.assertNotIn("Unknown", bot.render_dashboard_text(ud))
             self.assertNotIn("Unknown", bot.render_rejoin_text(ud))
+            self.assertNotIn("menu_linkfilter",
+                             all_callbacks(bot.main_menu()))
             screen, kb = bot.render_links_screen(ud, 0)
+            self.assertIn("rejoin_export_menu", all_callbacks(kb))
             for cb in ("rejoin_scan_links", "rejoin_link_types",
-                       "rejoin_blacklist"):
+                       "rejoin_blacklist", "linkfilter_scan"):
                 self.assertNotIn(cb, all_callbacks(kb))
-            self.assertNotIn("BLACKLIST", screen)
 
-            # Filter screen + menu
-            ftxt = bot.render_link_filter_text(ud)
-            self.assertIn("LINK FILTER", ftxt)
-            self.assertIn("Matched output: <b>3</b>", ftxt)
-            fcbs = all_callbacks(bot.link_filter_menu(ud))
-            for cb in ("linkfilter_scan", "linkfilter_download",
-                       "linkfilter_min_500", "linkfilter_min_1000",
-                       "linkfilter_min_5000", "linkfilter_min_custom"):
-                self.assertIn(cb, fcbs)
-            self.assertIn("menu_linkfilter", all_callbacks(bot.main_menu()))
-
-            # Preset 1000 via callback
-            q, _ctx = await press(uid, "linkfilter_min_1000")
-            self.assertEqual(ud.data["rej"]["filter_min_members"], 1000)
-            self.assertEqual(bot._filter_matched_links(ud),
-                             ["https://t.me/groupone", "https://t.me/chanone"])
-
-            # Custom minimum via text state
-            q, ctx = await press(uid, "linkfilter_min_custom")
-            upd = FakeMessageUpdate(uid, "2000")
-            await bot.message_handler(upd, ctx)
-            self.assertEqual(ud.data["rej"]["filter_min_members"], 2000)
-            self.assertEqual(bot._filter_matched_links(ud),
-                             ["https://t.me/chanone"])
-
-            # Download output .txt
+            # Export menu + preset download
+            q, _ctx = await press(uid, "rejoin_export_menu")
+            self.assertIn("EXPORT LINKS", q.edits[-1][0])
+            ecbs = all_callbacks(q.edits[-1][1]["reply_markup"])
+            for cb in ("export_all", "export_min_500", "export_min_1000",
+                       "export_min_5000", "export_custom"):
+                self.assertIn(cb, ecbs)
             b = FakeBot()
-            q, _ctx = await press(uid, "linkfilter_download", b=b)
+            q, _ctx = await press(uid, "export_min_1000", b=b)
             docs = [m for m in b.messages if m.get("doc")]
             self.assertEqual(len(docs), 1)
-            kwargs = docs[0]["kwargs"]
-            self.assertIn("2000plus", kwargs["filename"])
-            content = kwargs["document"].getvalue().decode("utf-8")
-            self.assertEqual(content, "https://t.me/chanone\n")
+            self.assertIn("1000plus", docs[0]["kwargs"]["filename"])
+            content = docs[0]["kwargs"]["document"].getvalue().decode("utf-8")
+            self.assertEqual(content.splitlines(),
+                             ["https://t.me/groupone", "https://t.me/chanone",
+                              "https://t.me/groupfive"])
 
-            # Back to 500 preset
-            q, _ctx = await press(uid, "linkfilter_min_500")
-            self.assertEqual(len(bot._filter_matched_links(ud)), 3)
+            # Custom minimum via text state
+            q, ctx = await press(uid, "export_custom")
+            upd = FakeMessageUpdate(uid, "2000")
+            await bot.message_handler(upd, ctx)
+            docs = [m for m in ctx.bot.messages if m.get("doc")]
+            self.assertEqual(len(docs), 1)
+            content = docs[0]["kwargs"]["document"].getvalue().decode("utf-8")
+            self.assertEqual(content.splitlines(),
+                             ["https://t.me/chanone", "https://t.me/groupfive"])
+
+            # Toggle OFF: next join stores nothing new
+            q, _ctx = await press(uid, "rejoin_filter_toggle")
+            self.assertFalse(ud.data["rej"]["filter_enabled"])
+            self.assertIn("Member filter: <b>OFF</b>",
+                          bot.render_rejoin_settings_text(ud))
+            del ud.data["rej"]["link_meta"]["https://t.me/chanone"]
+            await engine.execute_round()  # joins chanone with filter OFF
+            self.assertNotIn("https://t.me/chanone",
+                             ud.data["rej"]["link_meta"])
+
+            # Toggle ON again: next join stores again
+            q, _ctx = await press(uid, "rejoin_filter_toggle")
+            self.assertTrue(ud.data["rej"]["filter_enabled"])
+            del ud.data["rej"]["link_meta"]["https://t.me/discchan"]
+            await engine.execute_round()  # joins discchan with filter ON
+            self.assertEqual(
+                ud.data["rej"]["link_meta"]["https://t.me/discchan"]["members"],
+                900)
         finally:
             bot.USER_DATA_CACHE.pop(uid, None)
 
@@ -2290,6 +2311,9 @@ class JoinCycleTests(unittest.IsolatedAsyncioTestCase):
             "bl_clear", "bl_page_", "rejoin_scan_links", "rejoin_link_types",
             "linkcat_", "render_link_scan_screen", "format_link_type_summary",
             "link_category_counts", "_apply_link_filter", "run_link_scan",
+            "menu_linkfilter", "linkfilter_", "FILTER_LINKS", "FILTER_FILE",
+            "FILTER_MIN", "run_link_filter_scan", "render_link_filter_text",
+            "link_filter_menu", "_filter_matched_links", "_filter_type_counts",
         ]
         for token in forbidden:
             self.assertNotIn(token, source, "legacy token found: %s" % token)
